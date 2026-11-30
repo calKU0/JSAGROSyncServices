@@ -639,7 +639,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
 
                         // Oferta stoi na produkcie z katalogu, który odrzuciliśmy (np. zablokowane zdjęcie), a produkt
                         // ma już inne powiązanie - przepinamy ją na nie, żeby oba konta miały ten sam productId.
-                        await AlignOfferToProductLink(offer, product, token);
+                        var movedToLinkedProduct = await AlignOfferToProductLink(offer, product, token);
 
                         var keepCurrentPrice = await CheckPriceDrop(offer);
 
@@ -842,6 +842,15 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                         else if (unfixableReason != null)
                         {
                             unfixableChanges.Add((offer.Id, product.Code, IsCatalogId(offer.ProductId) ? offer.ProductId : null, unfixableReason));
+                        }
+
+                        // Oferta przeszła z odrzuconego produktu na nowy - zapisujemy to, żeby kolejny cykl nie przepinał jej znowu.
+                        // Gdy productSet poszedł do Allegro bez id (patch bez productSet przy zablokowanym zdjęciu), nie wiemy,
+                        // na czym oferta stoi - wtedy zostawiamy stare id i przepięcie wraca w następnym cyklu.
+                        if (response.IsSuccessStatusCode && movedToLinkedProduct
+                            && request.ProductSet?.Any(s => string.Equals(s.ProductObject?.Id, offer.ProductId, StringComparison.OrdinalIgnoreCase)) == true)
+                        {
+                            await _offerRepo.UpdateProductId(offer.Id, offer.ProductId, CancellationToken.None);
                         }
 
                         if (response.IsSuccessStatusCode)
@@ -1594,20 +1603,25 @@ namespace JSAGROSyncServices.Products.Services.Allegro
         /// na jednym koncie). Przepinamy ofertę, żeby oba konta miały ten sam productId.
         /// Listę odrzuconych czytamy tylko przy rozjeździe id - zwykle oferta i produkt mają to samo.
         /// </summary>
-        private async Task AlignOfferToProductLink(AllegroOffer offer, RolmarProduct product, CancellationToken ct)
+        /// <returns>
+        /// <c>true</c>, gdy oferta przechodzi na nowy produkt. Po udanym patchu wołający zapisuje nowe id w bazie -
+        /// inaczej oferta "przechodziła" z tego samego odrzuconego produktu w każdym cyklu, choć na Allegro już stała na nowym.
+        /// </returns>
+        private async Task<bool> AlignOfferToProductLink(AllegroOffer offer, RolmarProduct product, CancellationToken ct)
         {
             if (!LinksDiffer(offer.ProductId, product.AllegroId))
-                return;
+                return false;
 
             var rejected = await _productRepo.GetRejectedAllegroIds(product.Id, ct);
 
             if (!rejected.Contains(offer.ProductId!))
-                return;
+                return false;
 
             _logger.LogInformation("Offer {OfferId} ({Code}) moves from rejected Allegro product {OldId} to {NewId} linked to the product.",
                 offer.Id, product.Code, offer.ProductId, product.AllegroId);
 
             offer.ProductId = product.AllegroId;
+            return true;
         }
 
 

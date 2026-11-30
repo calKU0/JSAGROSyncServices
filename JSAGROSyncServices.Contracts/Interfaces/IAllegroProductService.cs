@@ -6,6 +6,9 @@
     /// </summary>
     public sealed record CatalogProductMatch(string? ProductId, string? CategoryId, string? Name)
     {
+        /// <summary>Siła dopasowania (im wyżej, tym pewniej to nasz towar) - porównuje kandydatów między wyszukiwaniami.</summary>
+        public int Rank { get; init; }
+
         public static readonly CatalogProductMatch None = new(null, null, null);
     }
 

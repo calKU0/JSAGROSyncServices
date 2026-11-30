@@ -102,6 +102,48 @@ namespace JSAGROSyncServices.Tests
             Assert.Null(Assert.Single(patch.ProductSet).ProductObject!.Parameters);
         }
 
+        private static readonly System.Text.Json.JsonSerializerOptions AllegroJson = new()
+        {
+            PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+        };
+
+        /// <summary>Pola najwyższego poziomu żądania tak, jak pójdą do Allegro.</summary>
+        private static System.Text.Json.Nodes.JsonObject TopLevel(JSAGROSyncServices.Contracts.DTOs.Allegro.ProductOfferRequest request) =>
+            System.Text.Json.Nodes.JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(request, AllegroJson))!.AsObject();
+
+        private static AllegroOffer RolmarOffer() => new()
+        {
+            Id = "18182729870",
+            ProductId = "4cc75215-e316-4f42-ab05-ee41eca23708",
+            CategoryId = 252435,
+            Status = "ACTIVE",
+            DeliveryName = "Mały Asortyment Rolmar",
+            Product = Product("4cc75215-e316-4f42-ab05-ee41eca23708")
+        };
+
+        [Fact]
+        public void Rolmar_offer_takes_its_description_from_the_catalog_product_and_images_from_us()
+        {
+            // Opis pokazuje produkt z katalogu - konto JSAGRO2 miało nasz opis, JSAGRO katalogowy.
+            var offer = Rolmar().BuildOffer(Product("4cc75215-e316-4f42-ab05-ee41eca23708"));
+
+            Assert.Null(offer.Description);
+            Assert.Equal(["https://example.test/a.jpg"], offer.Images);
+            Assert.False(TopLevel(offer).ContainsKey("description"));
+        }
+
+        [Fact]
+        public void Rolmar_patch_never_sends_a_description()
+        {
+            // "description": null nie przywraca opisu z katalogu - Allegro zapisało wtedy pusty opis (oferta 18182729870).
+            var full = Rolmar().PatchOffer(RolmarOffer(), keepCurrentPrice: false);
+
+            Assert.False(TopLevel(full).ContainsKey("description"));
+            Assert.False(TopLevel(OfferPatchContent.PriceAndStockOnly(full)).ContainsKey("description"));
+            Assert.Equal(["https://example.test/a.jpg"], full.Images);
+        }
+
         [Fact]
         public void InterCars_sends_only_the_catalog_product_id()
         {

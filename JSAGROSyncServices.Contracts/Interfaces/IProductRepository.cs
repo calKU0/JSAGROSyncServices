@@ -91,6 +91,12 @@ namespace JSAGROSyncServices.Contracts.Interfaces
         Task<bool> IsAllegroIdTakenByOther(string allegroId, int productId, CancellationToken ct);
 
         /// <summary>
+        /// Numery wszystkich produktów dostawcy tego serwisu (także zarchiwizowanych): id, kod, kod klienta, zamienniki.
+        /// Służą do rozpoznania produktu z katalogu, który podaje numer innego naszego towaru.
+        /// </summary>
+        Task<IReadOnlyList<RolmarProduct>> GetProductNumbers(CancellationToken ct);
+
+        /// <summary>
         /// Odpina produkt z katalogu od produktu i oferty, wyłącza wysyłanie parametrów produktu
         /// i kasuje znacznik wyszukiwania - kolejny cykl od razu szuka innego produktu z katalogu.
         /// </summary>

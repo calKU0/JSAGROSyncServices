@@ -59,6 +59,10 @@ namespace JSAGROSyncServices.Products.Services.Allegro
         private readonly IOfferFactory _offerFactory;
         private readonly ServiceContext _service;
 
+        /// <summary>Numery naszych produktów (numer -> id produktów) - ładowane raz na zakres (cykl). Patrz <see cref="OtherProductNumber"/>.</summary>
+        private IReadOnlyDictionary<string, int[]>? _ourNumbers;
+        private readonly SemaphoreSlim _ourNumbersGate = new(1, 1);
+
         public AllegroProductService(
             ILogger<AllegroProductService> logger,
             AllegroApiClient apiClient,
@@ -188,7 +192,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                 return;
 
             var sw = Stopwatch.StartNew();
-            int confirmedTotal = 0, unlinkedTotal = 0, failedTotal = 0, processed = 0;
+            int confirmedTotal = 0, unlinkedTotal = 0, replacedTotal = 0, failedTotal = 0, processed = 0;
 
             _logger.LogInformation("Allegro product links to verify: {Pending} (time budget {Budget} min).", pending.Count, VerifyTimeBudget.TotalMinutes);
 
@@ -213,37 +217,56 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                         "Allegro product links: {Invalid} of {Checked} in a batch failed verification - above the {Limit}% safety limit, " +
                         "nothing unlinked and verification stopped. Examples: {Examples}",
                         invalid.Count, checkedCount, MaxInvalidLinksPercent,
-                        string.Join("; ", invalid.Take(10).Select(x => $"{x.Product.Code} -> {x.CatalogName} ({x.Reason})")));
+                        string.Join("; ", invalid.Take(10).Select(x => $"{x.Product.Code} -> {x.CatalogName} ({x.Check.Problem})")));
                     break;
                 }
 
-                foreach (var (product, catalogName, reason) in invalid)
+                // Produkty z katalogu przypisane w tej porcji - dwa nasze produkty nie mogą dostać tego samego.
+                var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var (product, catalogName, check) in invalid)
                 {
+                    var replacement = check.Replacement;
+
+                    if (replacement?.ProductId != null && replacement.CategoryId != null
+                        && claimed.Add(replacement.ProductId)
+                        && !await _productRepository.IsAllegroIdTakenByOther(replacement.ProductId, product.Id, ct))
+                    {
+                        // Od razu pewniejszy produkt: stary odrzucamy (nie wróci w wyszukiwaniu), a oferta przejdzie na nowy
+                        // przy najbliższej aktualizacji - bez kończenia jej po drodze.
+                        await _productRepository.RejectAllegroProduct(product.Id, null, ct);
+                        await _productRepository.UpdateProductAllegroId(product.Id, replacement.ProductId, replacement.CategoryId, replacement.Name, ct);
+                        replacedTotal++;
+
+                        _logger.LogWarning("Allegro product {AllegroId} \"{CatalogName}\" for {Code} \"{Name}\" replaced with {NewId} \"{NewName}\" ({Reason}).",
+                            product.AllegroId, catalogName, product.Code, product.Name, replacement.ProductId, replacement.Name, check.Problem);
+                        continue;
+                    }
+
                     await _productRepository.UnlinkAllegroProduct(product.Id, null, reject: true, ct);
+                    unlinkedTotal++;
 
                     _logger.LogWarning("Allegro product {AllegroId} \"{CatalogName}\" does not match {Code} \"{Name}\" ({Reason}) - unlinked, searching again.",
-                        product.AllegroId, catalogName, product.Code, product.Name, reason);
+                        product.AllegroId, catalogName, product.Code, product.Name, check.Problem);
                 }
 
-                unlinkedTotal += invalid.Count;
-
                 // Czas porcji pokazuje, czy Allegro dławi zapytania - ponowienia po 429 klient loguje tylko na poziomie Debug.
-                _logger.LogInformation("Allegro product links verification: {Processed} of {Pending} checked ({Unlinked} unlinked so far, " +
+                _logger.LogInformation("Allegro product links verification: {Processed} of {Pending} checked ({Unlinked} unlinked, {Replaced} replaced so far, " +
                     "batch of {Batch} took {BatchSeconds:F0} s, {Failed} not checked).",
-                    processed, pending.Count, unlinkedTotal, batch.Length, (sw.Elapsed - batchStarted).TotalSeconds, failed);
+                    processed, pending.Count, unlinkedTotal, replacedTotal, batch.Length, (sw.Elapsed - batchStarted).TotalSeconds, failed);
             }
 
             _logger.LogInformation(
-                "Allegro product links verified: {Confirmed} confirmed, {Unlinked} unlinked, {Failed} not checked, " +
-                "{Remaining} left for the next cycles. Took {Elapsed}.",
-                confirmedTotal, unlinkedTotal, failedTotal, pending.Count - processed + failedTotal, sw.Elapsed);
+                "Allegro product links verified: {Confirmed} confirmed, {Unlinked} unlinked, {Replaced} replaced with a better catalog product, " +
+                "{Failed} not checked, {Remaining} left for the next cycles. Took {Elapsed}.",
+                confirmedTotal, unlinkedTotal, replacedTotal, failedTotal, pending.Count - processed + failedTotal, sw.Elapsed);
         }
 
-        private async Task<(List<int> Confirmed, List<(RolmarProduct Product, string? CatalogName, string Reason)> Invalid, int Failed)> VerifyBatchAsync(
+        private async Task<(List<int> Confirmed, List<(RolmarProduct Product, string? CatalogName, LinkCheck Check)> Invalid, int Failed)> VerifyBatchAsync(
             IReadOnlyCollection<RolmarProduct> batch, CancellationToken ct)
         {
             var confirmed = new ConcurrentBag<int>();
-            var invalid = new ConcurrentBag<(RolmarProduct Product, string? CatalogName, string Reason)>();
+            var invalid = new ConcurrentBag<(RolmarProduct Product, string? CatalogName, LinkCheck Check)>();
             var failed = 0;
 
             await LoadSpecifications(batch, ct);
@@ -252,7 +275,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
             {
                 try
                 {
-                    var catalogProduct = await _apiClient.GetAsync<SearchProdustsResponse.Product>($"/sale/products/{product.AllegroId}", token);
+                    var catalogProduct = await GetLinkedCatalogProduct(product, token);
 
                     // Brak odpowiedzi to także usunięty produkt - ale i chwilowy błąd; tego nie rozstrzygamy tutaj.
                     if (catalogProduct?.Id == null)
@@ -261,12 +284,12 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                         return;
                     }
 
-                    var problem = LinkProblem(catalogProduct, ProductIdentifiers(product), product);
+                    var check = await CheckLink(product, catalogProduct, token);
 
-                    if (problem == null)
+                    if (check.Problem == null)
                         confirmed.Add(product.Id);
                     else
-                        invalid.Add((product, catalogProduct.Name, problem));
+                        invalid.Add((product, catalogProduct.Name, check));
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -276,6 +299,48 @@ namespace JSAGROSyncServices.Products.Services.Allegro
             });
 
             return (confirmed.ToList(), invalid.ToList(), failed);
+        }
+
+        /// <summary>Wynik sprawdzenia powiązania: powód odpięcia (albo <c>null</c>) i ewentualny pewniejszy produkt na zamianę.</summary>
+        internal sealed record LinkCheck(string? Problem, CatalogProductMatch? Replacement)
+        {
+            public static readonly LinkCheck Valid = new(null, null);
+        }
+
+        /// <summary>Produkt z katalogu, pod który nasz produkt jest podpięty (<c>null</c> przy błędzie albo usuniętym produkcie).</summary>
+        internal Task<SearchProdustsResponse.Product?> GetLinkedCatalogProduct(RolmarProduct product, CancellationToken ct) =>
+            _apiClient.GetAsync<SearchProdustsResponse.Product>($"/sale/products/{product.AllegroId}", ct);
+
+        /// <summary>
+        /// Sprawdza istniejące powiązanie: najpierw regułami sprzeczności (<see cref="LinkProblem"/>), a gdy powiązanie
+        /// nie stoi na naszym EAN-ie i numerze w "Numerze katalogowym części" - także wyszukiwaniem. Jeśli katalog ma produkt
+        /// pewniej nasz, powiązanie jest błędne i dostaje go na zamianę. Tak wychwytujemy przewód 34821422U stojący pod
+        /// zestawem przewodów z tym samym EAN-em, choć w katalogu jest sam przewód z numerem 34821422U.
+        /// </summary>
+        internal async Task<LinkCheck> CheckLink(RolmarProduct product, SearchProdustsResponse.Product catalogProduct, CancellationToken ct)
+        {
+            var identifiers = ProductIdentifiers(product);
+            var problem = LinkProblem(catalogProduct, identifiers, product);
+
+            var otherNumber = problem == null ? OtherProductNumber(catalogProduct, product, await OurNumbers(ct), _service.Company) : null;
+
+            if (otherNumber != null)
+                problem = $"numer katalogowy innego naszego produktu ({otherNumber})";
+
+            if (problem != null)
+                return new LinkCheck(problem, null);
+
+            var rank = MatchRank(catalogProduct, identifiers, OwnNumbers(product), product);
+
+            if (rank >= SufficientRank(product) || identifiers.Count == 0)
+                return LinkCheck.Valid;
+
+            var better = await FindCatalogProduct(product, ct, excludedIds: [catalogProduct.Id!]);
+
+            if (better.ProductId == null || better.Rank <= rank)
+                return LinkCheck.Valid;
+
+            return new LinkCheck($"w katalogu jest pewniejszy produkt {better.ProductId} \"{better.Name}\" (siła dopasowania {better.Rank} wobec {rank})", better);
         }
 
         /// <summary>
@@ -319,24 +384,37 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                     rejected.Add(excluded);
             }
 
-            // EAN jest jednoznaczny, więc pytamy o niego trybem GTIN - bez dopasowań przybliżonych.
+            // Najpewniejszy kandydat ze wszystkich zapytań, nie pierwszy z brzegu. Ten sam EAN potrafią mieć dwa
+            // produkty z katalogu - sam przewód 34821422U i zestaw przewodów z nim w środku - a kolejność wyników
+            // Allegro się zmienia. Kończymy, gdy trafimy produkt z naszym EAN-em i numerem w "Numerze katalogowym części".
+            var best = CatalogProductMatch.None;
+            var ourNumbers = await OurNumbers(ct);
+
+            foreach (var (phrase, gtin) in SearchQueries(product))
+            {
+                var match = await SearchAsync(phrase, gtin, identifiers, product, rejected, mustHave, ourNumbers, ct);
+
+                if (match.ProductId != null && (best.ProductId == null || match.Rank > best.Rank))
+                    best = match;
+
+                if (best.ProductId != null && best.Rank >= SufficientRank(product))
+                    break;
+            }
+
+            return best;
+        }
+
+        /// <summary>
+        /// Zapytania do wyszukiwarki, od najbardziej precyzyjnego. EAN jest jednoznaczny, więc pytamy o niego
+        /// trybem GTIN - bez dopasowań przybliżonych.
+        /// </summary>
+        private IEnumerable<(string Phrase, bool Gtin)> SearchQueries(RolmarProduct product)
+        {
             if (IsGtin(product.Ean))
-            {
-                var byEan = await SearchAsync(product.Ean!, gtin: true, identifiers, product, rejected, mustHave, ct);
+                yield return (product.Ean!, true);
 
-                if (byEan.ProductId != null)
-                    return byEan;
-            }
-
-            foreach (var phrase in SearchPhrases(product))
-            {
-                var match = await SearchAsync(phrase, gtin: false, identifiers, product, rejected, mustHave, ct);
-
-                if (match.ProductId != null)
-                    return match;
-            }
-
-            return CatalogProductMatch.None;
+            foreach (var phrase in SearchPhrases(product).Distinct(StringComparer.OrdinalIgnoreCase))
+                yield return (phrase, false);
         }
 
         /// <summary>
@@ -418,6 +496,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
             RolmarProduct product,
             IReadOnlySet<string> rejected,
             IReadOnlyCollection<string> mustHave,
+            IReadOnlyDictionary<string, int[]> ourNumbers,
             CancellationToken ct)
         {
             if (string.IsNullOrWhiteSpace(phrase))
@@ -430,16 +509,23 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                 .Where(c => c.Id != null && c.Category?.Id != null)
                 .Where(c => !RequiresCatalogImages || c.Images.Count > 0)
                 .Where(c => !rejected.Contains(c.Id!))
+                // Produkt z katalogu z numerem innego naszego towaru to ten towar, nawet gdy ma nasz EAN: "Szczypce zaciskowe
+                // WMP133" miały w katalogu EAN szczypiec uniwersalnych WMP001 i weryfikacja przepięła na nie WMP001.
+                .Where(c => OtherProductNumber(c, product, ourNumbers, _service.Company) == null)
                 .ToList();
 
-            // Trafienie w "Numer katalogowy części" jest pewniejsze niż w numer zamiennika czy
-            // oryginału, więc najpierw kandydaci dopasowani po numerze własnym produktu.
-            var matched = candidates.Where(c => Matches(c, identifiers, primaryOnly: true) && IsConfirmedMatch(c, identifiers, product))
-                .Concat(candidates.Where(c => IsConfirmedMatch(c, identifiers, product)))
-                .DistinctBy(c => c.Id)
+            // Kandydaci od najpewniejszego (MatchRank): nasz numer w "Numerze katalogowym części" przed samym EAN-em,
+            // a ten przed numerem zamiennika czy oryginału. Przy równej sile decyduje kolejność Allegro.
+            var own = OwnNumbers(product);
+            var matched = candidates
+                .Select((candidate, index) => (Candidate: candidate, Index: index))
+                .Where(x => IsConfirmedMatch(x.Candidate, identifiers, product))
+                .Select(x => (x.Candidate, x.Index, Rank: MatchRank(x.Candidate, identifiers, own, product)))
+                .OrderByDescending(x => x.Rank)
+                .ThenBy(x => x.Index)
                 .ToList();
 
-            foreach (var candidate in matched)
+            foreach (var (candidate, _, rank) in matched)
             {
                 // Allegro pozwala na jedną aktywną ofertę danego produktu z katalogu. Produkt podpięty już pod
                 // inny nasz produkt (także innego dostawcy - oba sprzedajemy na tych samych kontach) blokował
@@ -466,7 +552,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                     }
                 }
 
-                return new CatalogProductMatch(candidate.Id, candidate.Category!.Id, candidate.Name);
+                return new CatalogProductMatch(candidate.Id, candidate.Category!.Id, candidate.Name) { Rank = rank };
             }
 
             if (result?.Products.Count > 0)
@@ -611,7 +697,182 @@ namespace JSAGROSyncServices.Products.Services.Allegro
             && Confirms(candidate, identifiers, product)
             && !HasConflictingEan(candidate, product)
             && !HasConflictingMeasures(product.Name, candidate.Name)
-            && !HasConflictingSpecifications(candidate, product);
+            && !HasConflictingSpecifications(candidate, product)
+            && CatalogSetDetector.Conflict(candidate, product) == null;
+
+        /// <summary>Produkt z katalogu ma tylko nasz EAN (żadnego innego) - najmocniejsze potwierdzenie, bo GTIN jest globalny.</summary>
+        private const int EanRank = 8;
+
+        /// <summary>Nasz EAN obok innych - katalog skleja czasem różne towary ("Szczypce Morsa" z EAN-em naszych szczypiec uniwersalnych i swoim).</summary>
+        private const int SharedEanRank = 3;
+
+        /// <summary>Nasz numer w "Numerze katalogowym części"/"Kodzie producenta".</summary>
+        internal const int OwnCatalogNumberRank = 4;
+
+        private const int NameNumberRank = 2;
+        private const int RelatedNumberRank = 1;
+
+        /// <summary>Produkt z katalogu podaje swój numer katalogowy i nie jest to żaden z naszych numerów.</summary>
+        private const int ForeignCatalogNumberPenalty = -1;
+
+        /// <summary>
+        /// Siła potwierdzonego dopasowania - porządkuje kandydatów, gdy pasuje kilku. Najwięcej znaczy EAN (8), bo jest
+        /// globalny: produkt Waryńskiego z naszym EAN-em i fabrycznym numerem "ZZ600073" w kategorii narzędzi to nasz
+        /// towar, a nie gorszy kandydat niż czyjś duplikat z naszym indeksem "WMN038", ale bez EAN-u i w kategorii części.
+        /// Dalej nasz numer w "Numerze katalogowym części" (4), numer jako słowo nazwy (2), numer zamiennika
+        /// czy oryginału (1). Cudzy numer katalogowy odejmuje 1 - przy tym samym EAN-ie wygrywa produkt z naszym numerem
+        /// (sam przewód 34821422U przed zestawem z numerem 34821422).
+        /// </summary>
+        internal static int MatchRank(SearchProdustsResponse.Product candidate, IReadOnlySet<string> identifiers,
+            IReadOnlySet<string> ownNumbers, RolmarProduct product)
+        {
+            var rank = 0;
+            var primary = NumberValues(candidate, PrimaryNumberParameters).ToList();
+
+            if (primary.Any(ownNumbers.Contains))
+                rank += OwnCatalogNumberRank;
+            else if (primary.Any(identifiers.Contains))
+                rank += RelatedNumberRank;
+            else if (primary.Count > 0)
+                rank += ForeignCatalogNumberPenalty;
+
+            rank += EanMatch(candidate, product) switch
+            {
+                EanMatchKind.Exclusive => EanRank,
+                EanMatchKind.Shared => SharedEanRank,
+                _ => 0
+            };
+
+            if (TokenizeName(candidate.Name).Any(t => !t.Glued && ownNumbers.Contains(t.Token)))
+                rank += NameNumberRank;
+
+            if (NumberValues(candidate, SecondaryNumberParameters).Any(identifiers.Contains))
+                rank += RelatedNumberRank;
+
+            return rank;
+        }
+
+        /// <summary>
+        /// Siła, przy której lepszego kandydata już nie będzie: nasz EAN (o ile go mamy) i nasz numer katalogowy.
+        /// Wyszukiwanie kończy się na takim trafieniu, a weryfikacja nie szuka zamiennika dla takiego powiązania.
+        /// </summary>
+        internal static int SufficientRank(RolmarProduct product) =>
+            ParameterFallbacks.IsValidGtin(Normalize(product.Ean)) ? EanRank + OwnCatalogNumberRank : OwnCatalogNumberRank;
+
+        private enum EanMatchKind { None, Shared, Exclusive }
+
+        /// <summary>Czy produkt z katalogu ma nasz EAN - jako jedyny czy obok innych kodów.</summary>
+        private static EanMatchKind EanMatch(SearchProdustsResponse.Product candidate, RolmarProduct product)
+        {
+            var ours = Normalize(product.Ean);
+
+            if (!ParameterFallbacks.IsValidGtin(ours))
+                return EanMatchKind.None;
+
+            var theirs = candidate.Parameters
+                .Where(p => EanParameters.Contains(p.Name, StringComparer.OrdinalIgnoreCase))
+                .SelectMany(p => p.Values ?? [])
+                .Select(Normalize)
+                .Where(ParameterFallbacks.IsValidGtin)
+                .ToList();
+
+            if (!theirs.Any(ean => GtinEquals(ean, ours)))
+                return EanMatchKind.None;
+
+            return theirs.All(ean => GtinEquals(ean, ours)) ? EanMatchKind.Exclusive : EanMatchKind.Shared;
+        }
+
+        /// <summary>
+        /// Znormalizowane numery z podanych parametrów - cała wartość i jej części rozdzielone przecinkiem, średnikiem
+        /// albo spacją ("34821422, 34821422U", "34821422U ORYGINAŁ").
+        /// </summary>
+        private static IEnumerable<string> NumberValues(SearchProdustsResponse.Product candidate, string[] parameterNames) =>
+            candidate.Parameters
+                .Where(p => parameterNames.Contains(p.Name, StringComparer.OrdinalIgnoreCase))
+                .SelectMany(p => p.Values ?? [])
+                .SelectMany(value => new[] { value }.Concat(value.Split([',', ';', '|', ' '], StringSplitOptions.RemoveEmptyEntries)))
+                .Select(Normalize)
+                .Where(value => value.Length > 0)
+                .Distinct(StringComparer.Ordinal);
+
+        private IReadOnlySet<string> OwnNumbers(RolmarProduct product) => OwnNumbers(product, _service.Company);
+
+        /// <summary>
+        /// Numer katalogowy innego naszego produktu, który podaje produkt z katalogu ("Numer katalogowy części",
+        /// "Kod producenta"), albo <c>null</c>. Gdy wśród numerów jest też nasz, produkt z katalogu jest nasz.
+        /// Katalog bywa błędny co do EAN-u (WMP133 z EAN-em WMP001), a numerem innego naszego towaru nie pomyli się nasz.
+        /// </summary>
+        internal static string? OtherProductNumber(SearchProdustsResponse.Product candidate, RolmarProduct product,
+            IReadOnlyDictionary<string, int[]> ourNumbers, IntegrationCompany company)
+        {
+            if (ourNumbers.Count == 0)
+                return null;
+
+            var primary = NumberValues(candidate, PrimaryNumberParameters).ToList();
+            var own = OwnNumbers(product, company);
+
+            if (primary.Any(own.Contains))
+                return null;
+
+            return primary.FirstOrDefault(number => ourNumbers.TryGetValue(number, out var ids) && ids.Any(id => id != product.Id));
+        }
+
+        /// <summary>Mapa numer -> id naszych produktów z tymi numerami (<see cref="OwnNumbers(RolmarProduct, IntegrationCompany)"/>).</summary>
+        internal static IReadOnlyDictionary<string, int[]> BuildOurNumbers(IEnumerable<RolmarProduct> products, IntegrationCompany company) =>
+            products
+                .SelectMany(p => OwnNumbers(p, company).Select(number => (Number: number, p.Id)))
+                .GroupBy(x => x.Number, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Select(x => x.Id).Distinct().ToArray(), StringComparer.Ordinal);
+
+        private async Task<IReadOnlyDictionary<string, int[]>> OurNumbers(CancellationToken ct)
+        {
+            if (_ourNumbers != null)
+                return _ourNumbers;
+
+            await _ourNumbersGate.WaitAsync(ct);
+
+            try
+            {
+                if (_ourNumbers == null)
+                {
+                    try
+                    {
+                        _ourNumbers = BuildOurNumbers(await _productRepository.GetProductNumbers(ct), _service.Company);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Bez listy numerów działamy jak dotąd - tylko w tym cyklu, kolejny spróbuje ponownie.
+                        _logger.LogWarning(ex, "Loading our product numbers failed - catalog products are not checked for numbers of our other products.");
+                        return new Dictionary<string, int[]>();
+                    }
+                }
+
+                return _ourNumbers;
+            }
+            finally
+            {
+                _ourNumbersGate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Numery katalogowe samego towaru (bez EAN-u i bez zamienników Gąski, które są numerami innych producentów).
+        /// Ich trafienie w "Numer katalogowy części" to najmocniejsze potwierdzenie.
+        /// </summary>
+        internal static IReadOnlySet<string> OwnNumbers(RolmarProduct product, IntegrationCompany company)
+        {
+            IEnumerable<string?> values = company switch
+            {
+                IntegrationCompany.InterCars => CatalogNumberVariants(product.Substitutes).Concat(CatalogNumberVariants(product.CustomerCode)),
+                IntegrationCompany.Rolmar => RolmarNumberVariants(product.Code),
+                _ => [product.Code]
+            };
+
+            return values
+                .Select(Normalize)
+                .Where(IsUsableIdentifier)
+                .ToHashSet(StringComparer.Ordinal);
+        }
 
         /// <summary>Najmniejsza część naszych słów, którą musi mieć nazwa produktu z katalogu przy powiązaniu bez numeru.</summary>
         private const double MinLinkNameOverlap = 0.35;
@@ -638,6 +899,11 @@ namespace JSAGROSyncServices.Products.Services.Allegro
 
             if (specification != null)
                 return $"inna specyfikacja: {specification}";
+
+            var set = CatalogSetDetector.Conflict(candidate, product);
+
+            if (set != null)
+                return $"zestaw zamiast pojedynczej części ({set})";
 
             var plausible = IsConfirmedMatch(candidate, identifiers, product)
                             || MatchesCodeExactly(candidate, identifiers)

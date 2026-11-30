@@ -763,6 +763,20 @@ namespace JSAGROSyncServices.Products.Repositories
             }
         }
 
+        public async Task<IReadOnlyList<RolmarProduct>> GetProductNumbers(CancellationToken ct)
+        {
+            using var connection = _context.CreateConnection();
+
+            var rows = await connection.QueryAsync<RolmarProduct>(
+                new CommandDefinition(
+                    "SELECT Id, Code, CustomerCode, Substitutes FROM dbo.RolmarProducts WHERE IntegrationCompany = @IntegrationCompany",
+                    new { IntegrationCompany = (int)_service.Company },
+                    commandTimeout: 300,
+                    cancellationToken: ct));
+
+            return rows.ToList();
+        }
+
         public async Task<bool> IsAllegroIdTakenByOther(string allegroId, int productId, CancellationToken ct)
         {
             using var connection = _context.CreateConnection();

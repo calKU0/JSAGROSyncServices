@@ -67,8 +67,8 @@ namespace JSAGROSyncServices.Products.Helpers
                         Currency = "PLN"
                     }
                 },
+                // Bez opisu: oferta pokazuje opis produktu z katalogu, pod który jest podpięta. Zdjęcia - nasze.
                 Images = GalleryImages(product),
-                Description = BuildDescription(product, GalleryImages(product)),
                 External = new External
                 {
                     Id = product.Code
@@ -201,18 +201,13 @@ namespace JSAGROSyncServices.Products.Helpers
                 .Take(MaxGalleryImages)
                 .ToList();
 
-            // Zdjęcia wgrane w tym cyklu (po resecie galerii) nie są jeszcze oznaczone jako podpięte.
-            // Bez nich patch nie miał ani galerii, ani opisu, a Allegro zostawiało stary opis ze
-            // zdjęciami spoza nowej galerii ("GalleryPhotosInStandardizedDescription").
+            // Zdjęcia wgrane w tym cyklu (po resecie galerii) nie są jeszcze oznaczone jako podpięte -
+            // bez nich patch nie miałby galerii.
             var images = connectedImages != null && connectedImages.Any()
                 ? connectedImages
                 : product.AllegroImages?.Count > 0 ? GalleryImages(product) : null;
 
-            var description = images != null
-                ? BuildDescription(product, images)
-                : null;
-
-            return new ProductOfferRequest
+            var request = new ProductOfferRequest
             {
                 // Bez productSet Allegro odrzuca patch: nie widzi podpietego produktu,
                 // producenta odpowiedzialnego ani informacji o bezpieczenstwie (GPSR).
@@ -241,7 +236,6 @@ namespace JSAGROSyncServices.Products.Helpers
                         }
                     },
                 Images = images,
-                Description = description,
                 // Wyłącznie obowiązkowe parametry oferty (np. "Stan") - parametry produktu daje produkt z katalogu.
                 Parameters = NullIfEmpty(BuildParameters(product.Parameters, isForProduct: false)),
                 External = new External
@@ -280,6 +274,10 @@ namespace JSAGROSyncServices.Products.Helpers
                     ImpliedWarranty = new ImpliedWarranty { Name = allegroSettings.AllegroImpliedWarranty }
                 },
             };
+
+            // Opisu nie wysyłamy - zostaje ten, który oferta ma. Jawny "description": null NIE przywraca opisu z katalogu:
+            // Allegro zapisuje wtedy pusty opis (sprawdzone 26.11 na ofercie 18182729870).
+            return request;
         }
 
         /// <summary>
@@ -414,188 +412,6 @@ namespace JSAGROSyncServices.Products.Helpers
         private static List<string> GalleryImages(RolmarProduct product) =>
             product.AllegroImages.Select(i => i.Url).Distinct().Take(MaxGalleryImages).ToList();
 
-        /// <summary>
-        /// Opis używa wyłącznie zdjęć z galerii. Zdjęcie z opisu, którego nie ma w galerii, Allegro
-        /// dokłada do oferty - przy produktach z ponad 16 zdjęciami kończyło się to błędem limitu zdjęć.
-        /// </summary>
-        private static Description BuildDescription(RolmarProduct product, IReadOnlyList<string> images)
-        {
-            var description = new Description
-            {
-                Sections = new List<Section>()
-            };
-
-            int imageIndex = 0;
-
-            // 0. First image full-width on top
-            if (images.Count > 0)
-            {
-                description.Sections.Add(new Section
-                {
-                    SectionItems = new List<SectionItem>
-                    {
-                        new SectionItem
-                        {
-                            Type = "IMAGE",
-                            Url = images[imageIndex++]
-                        }
-                    }
-                });
-            }
-
-            // 0. Product header (Name + Producer + Code)
-            string nameHtml = $"<p><b>{RemoveHiddenAscii(System.Net.WebUtility.HtmlEncode(product.Name))}</b></p>";
-
-            string codeHtml = !string.IsNullOrWhiteSpace(product.Code)
-                ? $"<p><b>Kod produktu: </b>{RemoveHiddenAscii(System.Net.WebUtility.HtmlEncode(product.Code))}</p>"
-                : string.Empty;
-
-            string producerHtml = !string.IsNullOrWhiteSpace(product.SupplierName)
-                ? $"<p><b>Producent: </b>{RemoveHiddenAscii(System.Net.WebUtility.HtmlEncode(product.SupplierName))}</p>"
-                : string.Empty;
-
-            // Opis od Rolmara bywa sformatowany HTML-em (<b>, <br />) - zamieniamy go na akapity i listy,
-            // zamiast kodować całość i pokazywać kupującemu surowe tagi.
-            string descriptionHtml = !string.IsNullOrWhiteSpace(product.Description) && product.Description != product.Name
-                ? SupplierHtml.ToLabelledBlocks("Opis:", RemoveHiddenAscii(product.Description))
-                : string.Empty;
-
-            string warning = string.Empty;
-
-            if (string.Equals(product.Unit, "MB", StringComparison.OrdinalIgnoreCase) || string.Equals(product.Unit, "M", StringComparison.OrdinalIgnoreCase) || string.Equals(product.Unit, "METR", StringComparison.OrdinalIgnoreCase))
-            {
-                warning = $"<p><b>UWAGA:</b> {System.Net.WebUtility.HtmlEncode($"PODANA CENA KUP TERAZ TO CENA ZA 1 METR BIEŻĄCY")}</p>";
-            }
-
-            if (product.Package > 1)
-            {
-                warning = $"<p><b>UWAGA:</b> {System.Net.WebUtility.HtmlEncode($"PODANA CENA KUP TERAZ TO CENA ZA 1 KOMPLET = {product.Package} {ConjugationHelper.Unit(Convert.ToInt32(product.Package), product.Unit).ToUpper()}")}</p>";
-            }
-
-            string fitsText = string.Empty;
-            if (!string.IsNullOrEmpty(product.Fits))
-            {
-                fitsText = SupplierHtml.ToLabelledBlocks("Pasuje do:", product.Fits);
-            }
-
-            string crossNumbersText = string.Empty;
-            if (!string.IsNullOrEmpty(product.Substitutes))
-            {
-                crossNumbersText = SupplierHtml.ToLabelledBlocks("Symbol zamiennika:", product.Substitutes);
-            }
-
-            // Build the content string for text fields
-            var contentBuilder = new StringBuilder();
-            contentBuilder.Append(nameHtml)
-                          .Append(codeHtml)
-                          .Append(descriptionHtml)
-                          .Append(producerHtml)
-                          .Append(crossNumbersText)
-                          .Append(warning);
-
-            // Build the section
-            var mainSectionItems = new List<SectionItem>
-            {
-                new SectionItem
-                {
-                    Type = "TEXT",
-                    Content = contentBuilder.ToString()
-                }
-            };
-
-            // Add image
-            if (imageIndex < images.Count)
-            {
-                mainSectionItems.Add(new SectionItem
-                {
-                    Type = "IMAGE",
-                    Url = images[imageIndex++]
-                });
-            }
-
-            description.Sections.Add(new Section
-            {
-                SectionItems = mainSectionItems
-            });
-
-            string parametersHtml = string.Empty;
-
-            if (product.Specifications != null && product.Specifications.Any())
-            {
-                var attributesList = string.Join("",
-                    product.Specifications
-                        .Where(p => !((p.Name == "Opakowanie" && p.Value == "1") || (p.Name == "Opakowanie zbiorcze" && p.Value == "1")))
-                        .Select(p =>
-                            $"<li><b>{RemoveHiddenAscii(System.Net.WebUtility.HtmlEncode(p.Name))}</b>: " +
-                            $"{RemoveHiddenAscii(System.Net.WebUtility.HtmlEncode(p.Value))} " +
-                            $"{RemoveHiddenAscii(System.Net.WebUtility.HtmlEncode(p.UnitName))}</li>"
-                        )
-                );
-
-                if (!string.IsNullOrWhiteSpace(attributesList))
-                {
-                    parametersHtml = $"<p><b>Parametry/Wymiary:</b></p><ul>{attributesList}</ul>";
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(parametersHtml))
-            {
-                var parametersSectionItems = new List<SectionItem>();
-
-                // Add image to parameters section
-                if (imageIndex < images.Count)
-                {
-                    parametersSectionItems.Add(new SectionItem
-                    {
-                        Type = "IMAGE",
-                        Url = images[imageIndex++]
-                    });
-                }
-
-                parametersSectionItems.Add(
-                    new SectionItem
-                    {
-                        Type = "TEXT",
-                        Content = parametersHtml
-                    }
-                );
-
-                description.Sections.Add(new Section
-                {
-                    SectionItems = parametersSectionItems
-                });
-            }
-
-            while (imageIndex < images.Count)
-            {
-                var sectionImageItems = new List<SectionItem>();
-
-                // First image
-                sectionImageItems.Add(new SectionItem
-                {
-                    Type = "IMAGE",
-                    Url = images[imageIndex++]
-                });
-
-                // Add second image if available
-                if (imageIndex < images.Count)
-                {
-                    sectionImageItems.Add(new SectionItem
-                    {
-                        Type = "IMAGE",
-                        Url = images[imageIndex++]
-                    });
-                }
-
-                description.Sections.Add(new Section
-                {
-                    SectionItems = sectionImageItems
-                });
-            }
-
-            return description;
-        }
-
         public static decimal CalculatePrice(RolmarProduct product, PriceSettings priceSettings, List<DeliverySettings> deliveries)
         {
             var calculatedPrice = product.PriceGross;
@@ -620,13 +436,6 @@ namespace JSAGROSyncServices.Products.Helpers
                 return priceSettings.MarginRanges.Last().Margin;
 
             return range.Margin;
-        }
-
-        private static string RemoveHiddenAscii(string input)
-        {
-            if (string.IsNullOrEmpty(input)) return input;
-            // Remove ASCII control characters except newline (10) and carriage return (13)
-            return new string(input.Where(c => c >= 32 || c == 10 || c == 13).ToArray());
         }
     }
 }
