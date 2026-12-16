@@ -31,15 +31,15 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Settings
         /// Tryb próbny: serwis buduje oferty i loguje, ile jest gotowych i dlaczego reszta odpadła,
         /// ale nic nie wysyła do InPost (żadnych POST/PATCH). Odczyt kategorii i atrybutów działa normalnie.
         /// </summary>
-        public bool DryRun { get; set; } = true;
+        public bool DryRun { get; set; }
 
         /// <summary>
         /// Bezpiecznik: jeśli w jednym cyklu do zamknięcia wychodzi więcej niż tyle procent ofert
         /// w InPost, nic nie jest zamykane, a w logu pojawia się błąd. Chroni przed zamknięciem
         /// całego asortymentu przez chwilowo złe dane (np. stan 0 w trakcie pobierania produktów
-        /// od dostawcy, pusta mapa kategorii). 0 = bez bezpiecznika.
+        /// od dostawcy, pusta mapa kategorii). 0 = bez bezpiecznika (domyślnie).
         /// </summary>
-        public decimal MaxClosePercentPerCycle { get; set; } = 10m;
+        public decimal MaxClosePercentPerCycle { get; set; }
 
         /// <summary>Jeden cykl i koniec - do ręcznych uruchomień i testów.</summary>
         public bool RunOnce { get; set; }
@@ -50,8 +50,8 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Settings
         /// </summary>
         public List<string> TestOfferIds { get; set; } = new();
 
-        /// <summary>Ile nowych ofert wolno założyć w jednym cyklu. 0 = bez limitu.</summary>
-        public int MaxNewOffersPerCycle { get; set; } = 5;
+        /// <summary>Ile nowych ofert wolno założyć w jednym cyklu. 0 = bez limitu (domyślnie).</summary>
+        public int MaxNewOffersPerCycle { get; set; }
 
         /// <summary>
         /// Ile ofert wolno w jednym cyklu zaktualizować treściowo (opis, atrybuty, zdjęcia, wymiary...).
@@ -147,6 +147,12 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Settings
         public decimal MaxSideCm { get; set; } = 120m;
         public decimal MaxDimensionsSumCm { get; set; } = 220m;
         public decimal MaxWeightKg { get; set; } = 30m;
+
+        /// <summary>
+        /// Waga wysyłana, gdy produkt jej nie ma. Bez wagi InPost nie dobiera metody dostawy i odrzuca
+        /// ofertę (DELIVERY_METHOD_NOT_VALID). 0 = nie wysyłaj wagi zastępczej.
+        /// </summary>
+        public decimal FallbackWeightKg { get; set; } = 1m;
 
         public int MaxImages { get; set; } = 20;
     }

@@ -6,7 +6,6 @@ using JSAGROSyncServices.Infrastructure.Services;
 using JSAGROSyncServices.Products.Configuration;
 using JSAGROSyncServices.Products.Helpers;
 using JSAGROSyncServices.Products.Settings;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -22,7 +21,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
         private const int OfferPageSize = 1000;
         /// <summary>Ile zapytań wysyłamy równolegle. Z konfiguracji, bo zależy od limitów konta.</summary>
         private int MaxParallelism => Math.Clamp(_appSettings.AllegroParallelism, 1, 25);
-        private const int MaxOfferDetailsPerCycle = 3000;
+        private const int MaxOfferDetailsPerCycle = 50000;
 
         /// <summary>Ile ofert konczymy jedna komenda publikacji.</summary>
         private const int EndOffersBatchSize = 500;
@@ -833,7 +832,7 @@ namespace JSAGROSyncServices.Products.Services.Allegro
                             contentStateChanges.Add((offer.Id, null));
                         }
 
-        
+
                         if (response.IsSuccessStatusCode)
                         {
                             if (knownUnfixable.Contains(offer.Id))

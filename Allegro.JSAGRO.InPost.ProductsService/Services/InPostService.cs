@@ -92,6 +92,11 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
                     _logger.LogWarning("Test offer {OfferId} is not a candidate (inactive, other price list or no supplier product).", missing);
             }
 
+            var trackedByCode = (await _repository.GetTrackedAsync(Account, ct))
+                .Where(t => !string.IsNullOrWhiteSpace(t.ExternalId))
+                .GroupBy(t => t.ExternalId.Trim(), StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(t => t.InPostOfferId != null).First(), StringComparer.OrdinalIgnoreCase);
+
             var results = new List<OfferBuildResult>();
 
             // Jeden produkt = jedna oferta InPost (SKU musi być unikalne). Gdy produkt ma kilka ofert
@@ -108,6 +113,12 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
                 var offer = ordered[0];
                 var match = mapper.Map(offer.CategoryId);
                 var categoryId = match.InPostCategoryId;
+
+                if (trackedByCode.TryGetValue(group.Key, out var trackedRow))
+                {
+                    categoryId = await ResolveCategoryOverrideAsync(offer, trackedRow, categoryId, builder, ct);
+                    await ApplyRejectedImagesAsync(offer, trackedRow, builder, ct);
+                }
 
                 if (categoryId == null || _catalog.Find(categoryId) is not { Leaf: true })
                 {
@@ -128,6 +139,217 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
             return results;
         }
 
+        /// <summary>
+        /// Kategoria po odrzuceniu przez walidację InPost. Produkt stojący na Allegro w niepasującej
+        /// kategorii (np. szczypce w "Części do maszyn rolniczych") InPost zostawia w PENDING z błędem
+        /// CATEGORY_INCORRECT. Wtedy bierzemy kategorię z podpowiedzi InPost dla nazwy produktu
+        /// i zapamiętujemy ją - kolejne cykle wysyłają ofertę już w niej. Każdą odrzuconą kategorię
+        /// zapisujemy, żeby kolejna podpowiedź jej nie zwróciła - bez tego serwis krążył między dwiema
+        /// odrzuconymi kategoriami. Tak samo traktujemy kategorię, która wymaga atrybutu, którego nie mamy
+        /// w danych (CATEGORY_ATTRIBUTES_INCORRECT, np. klasa energetyczna żarówek w "Dom i ogród > Oświetlenie").
+        /// </summary>
+        private async Task<string?> ResolveCategoryOverrideAsync(InPostSourceOffer offer, TrackedInPostOffer tracked, string? mapped, InPostOfferBuilder builder, CancellationToken ct)
+        {
+            var current = tracked.CategoryOverride is { } saved && _catalog.Find(saved) is { Leaf: true } ? saved : mapped;
+
+            if (current == null)
+                return current;
+
+            var categoryRejected = IsCategoryRejected(tracked.ValidationErrors, _catalog.PathOf(current));
+
+            if (!categoryRejected && HasAttributeErrors(tracked.ValidationErrors))
+            {
+                var missing = builder.MissingRequiredAttributes(offer, await _catalog.GetAttributesAsync(current, ct));
+                categoryRejected = IsMissingAttributeRejected(tracked.ValidationErrors, missing);
+            }
+
+            if (!categoryRejected)
+                return current;
+
+            var rejected = ParseRejectedCategories(tracked.RejectedCategories);
+
+            // Już odrzucona i zapisana - podpowiedzi sprawdziliśmy wtedy i nic nowego nie dały.
+            if (!rejected.Add(current))
+                return current;
+
+            var name = string.IsNullOrWhiteSpace(offer.Name) ? offer.Product.Name : offer.Name;
+            var hinted = await FindHintedCategoryAsync(offer.Product.Ean, name, rejected,
+                async (id, token) => builder.MissingRequiredAttributes(offer, await _catalog.GetAttributesAsync(id, token)).Count == 0, ct);
+
+            if (hinted == null)
+            {
+                await _repository.SetCategoryOverrideAsync(tracked.AllegroOfferId, current, JoinRejectedCategories(rejected), ct);
+
+                _logger.LogWarning("InPost rejected category '{Category}' for {Code}, and InPost hints for EAN {Ean} and '{Name}' suggest no category that was not rejected before ({Count} rejected) - the offer stays PENDING, fix it in the InPost panel.",
+                    _catalog.PathOf(current), offer.Product.Code, offer.Product.Ean, name, rejected.Count);
+
+                return current;
+            }
+
+            await _repository.SetCategoryOverrideAsync(tracked.AllegroOfferId, hinted, JoinRejectedCategories(rejected), ct);
+
+            _logger.LogInformation("InPost rejected category '{Rejected}' for {Code} - using '{Hinted}' suggested by InPost.",
+                _catalog.PathOf(current), offer.Product.Code, _catalog.PathOf(hinted));
+
+            return hinted;
+        }
+
+        /// <summary>
+        /// Zdjęcia odrzucone przez InPost (IMAGE_NOT_FOUND - za małe, uszkodzone, niedostępne). InPost
+        /// podaje nazwy plików, pod którymi je wysłaliśmy; zapamiętujemy ich adresy i nie wysyłamy ich
+        /// więcej - oferta idzie z pozostałymi zdjęciami.
+        /// </summary>
+        private async Task ApplyRejectedImagesAsync(InPostSourceOffer offer, TrackedInPostOffer tracked, InPostOfferBuilder builder, CancellationToken ct)
+        {
+            var rejected = ParseRejectedImages(tracked.RejectedImages);
+            offer.RejectedImageUrls = new HashSet<string>(rejected, StringComparer.OrdinalIgnoreCase);
+
+            var names = RejectedImageNames(tracked.ValidationErrors);
+
+            if (names.Count == 0)
+                return;
+
+            var newlyRejected = builder.BuildImages(offer)
+                .Where(i => names.Contains(i.FileName))
+                .ToList();
+
+            if (newlyRejected.Count == 0)
+                return;
+
+            foreach (var image in newlyRejected)
+                rejected.Add(image.FileUrl);
+
+            // Jawnie, a nie przez współdzielony zbiór - oferta budowana w tym cyklu idzie już bez tych zdjęć.
+            offer.RejectedImageUrls = new HashSet<string>(rejected, StringComparer.OrdinalIgnoreCase);
+
+            await _repository.SetRejectedImagesAsync(tracked.AllegroOfferId, string.Join('\n', rejected), ct);
+
+            _logger.LogInformation("InPost rejected image(s) {Names} of {Code} - sending the offer without them.",
+                string.Join(", ", newlyRejected.Select(i => i.FileName)), offer.Product.Code);
+        }
+
+        /// <summary>Nazwy plików zdjęć wskazane w błędzie IMAGE_NOT_FOUND.</summary>
+        internal static HashSet<string> RejectedImageNames(string? validationErrors)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (validationErrors == null || !validationErrors.Contains("IMAGE_NOT_FOUND", StringComparison.Ordinal))
+                return names;
+
+            foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(validationErrors, @"[\w.\-]+-\d+\.jpg", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                names.Add(match.Value);
+
+            return names;
+        }
+
+        internal static HashSet<string> ParseRejectedImages(string? value) =>
+            new((value ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Czy InPost odrzucił właśnie tę kategorię (błąd podaje jej pełną ścieżkę).</summary>
+        internal static bool IsCategoryRejected(string? validationErrors, string categoryPath) =>
+            validationErrors != null
+            && validationErrors.Contains("CATEGORY_INCORRECT", StringComparison.Ordinal)
+            && validationErrors.Contains($"'{categoryPath}'", StringComparison.OrdinalIgnoreCase);
+
+        private static bool HasAttributeErrors(string? validationErrors) =>
+            validationErrors != null && validationErrors.Contains("CATEGORY_ATTRIBUTES_INCORRECT", StringComparison.Ordinal);
+
+        /// <summary>
+        /// Czy InPost odrzucił ofertę za brak wymaganego atrybutu, którego nie umiemy wypełnić -
+        /// błąd podaje nazwę atrybutu ("Atrybut 'Klasa efektywności energetycznej' wymaga ...").
+        /// Błąd w atrybucie, który wysyłamy, nie zmienia kategorii.
+        /// </summary>
+        internal static bool IsMissingAttributeRejected(string? validationErrors, IReadOnlySet<string> missingRequired) =>
+            HasAttributeErrors(validationErrors)
+            && missingRequired.Any(name => validationErrors!.Contains($"'{name}'", StringComparison.OrdinalIgnoreCase));
+
+        /// <summary>
+        /// Najczęstsza kategoria-liść w podpowiedziach InPost. Najpierw po EAN - gdy InPost ma produkt
+        /// w katalogu, dostajemy jego kategorię (nazwa potrafi trafić absurdalnie: grabie do liści
+        /// wyszły w "Książki > Prawo cywilne", a EAN dał "Ogród > Pozostałe elementy ogrodu").
+        /// Potem po nazwie: pełna zwykle nic nie zwraca ("Szczypce wydłużone wygięte 160 mm Waryński"),
+        /// więc skracamy ją od końca, aż pojawią się wyniki ("Szczypce wydłużone", "Szczypce").
+        /// Wybieramy kategorię, której wymagane atrybuty umiemy wypełnić; gdy żadna taka nie wyjdzie,
+        /// pierwszą znalezioną.
+        /// </summary>
+        private async Task<string?> FindHintedCategoryAsync(string? ean, string name, IReadOnlySet<string> rejected,
+            Func<string, CancellationToken, Task<bool>> canFillAttributes, CancellationToken ct)
+        {
+            string? fallback = null;
+            var checkedIds = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var query in HintQueries(ean, name))
+            {
+                HintPage page;
+
+                try
+                {
+                    page = await _client.GetAsync<HintPage>(_client.Org($"offers/hint?limit=10&{query}"), ct);
+                }
+                catch (InPostApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+                {
+                    continue;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning("InPost hint for '{Query}' failed: {Error}", query, Describe(ex));
+                    return fallback;
+                }
+
+                var ranked = RankHintedCategories((page.Data ?? new List<Hint>()).Select(h => h.Product?.CategoryId), rejected,
+                    id => _catalog.Find(id) is { Leaf: true });
+
+                foreach (var id in ranked)
+                {
+                    fallback ??= id;
+
+                    if (checkedIds.Add(id) && await canFillAttributes(id, ct))
+                        return id;
+                }
+            }
+
+            return fallback;
+        }
+
+        /// <summary>Zapytania o podpowiedzi w kolejności: EAN, potem nazwa skracana od końca.</summary>
+        internal static IEnumerable<string> HintQueries(string? ean, string name)
+        {
+            var trimmedEan = ean?.Trim();
+
+            if (!string.IsNullOrEmpty(trimmedEan) && trimmedEan.All(char.IsAsciiDigit))
+                yield return $"ean={trimmedEan}";
+
+            var words = (name ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            for (var count = words.Length; count >= 1; count--)
+            {
+                var query = string.Join(' ', words.Take(count));
+
+                if (query.Length < 3)
+                    yield break;
+
+                yield return $"name={Uri.EscapeDataString(query)}";
+            }
+        }
+
+        /// <summary>Najczęstsza kategoria-liść z podpowiedzi, której InPost jeszcze nie odrzucił dla oferty.</summary>
+        internal static string? PickHintedCategory(IEnumerable<string?> hintedIds, IReadOnlySet<string> rejected, Func<string, bool> isLeaf) =>
+            RankHintedCategories(hintedIds, rejected, isLeaf).FirstOrDefault();
+
+        /// <summary>Kategorie-liście z podpowiedzi, od najczęstszej, bez odrzuconych dla oferty.</summary>
+        internal static List<string> RankHintedCategories(IEnumerable<string?> hintedIds, IReadOnlySet<string> rejected, Func<string, bool> isLeaf) =>
+            hintedIds
+                .Where(id => id != null && !rejected.Contains(id) && isLeaf(id))
+                .GroupBy(id => id!)
+                .OrderByDescending(g => g.Count())
+                .Select(g => g.Key)
+                .ToList();
+
+        internal static HashSet<string> ParseRejectedCategories(string? value) =>
+            new((value ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase);
+
+        internal static string JoinRejectedCategories(IEnumerable<string> categories) => string.Join(';', categories);
+
         // ------------------------------------------------------------------ wysyłka
 
         /// <summary>
@@ -140,6 +362,17 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
             if (string.IsNullOrWhiteSpace(_credentials.OrganizationId))
                 throw new InvalidOperationException("Brak 'InPostApiCredentials:OrganizationId'.");
 
+            // Statusy i błędy walidacji odświeżamy przed budową ofert: walidacja InPost (np. CATEGORY_INCORRECT)
+            // przychodzi asynchronicznie, a odpowiedź PATCH-a z poprzedniego cyklu jej nie zawiera. Budowa ofert
+            // musi widzieć aktualne błędy, żeby zmienić kategorię odrzuconą przez InPost. To same odczyty z InPost,
+            // więc działają też w trybie próbnym.
+            var tracked = (await _repository.GetTrackedAsync(Account, ct))
+                .ToDictionary(t => t.AllegroOfferId, StringComparer.OrdinalIgnoreCase);
+
+            await ResolvePendingCommandsAsync(tracked.Values, ct);
+
+            await RefreshStatusesAsync(tracked.Values.Where(t => t.InPostOfferId != null && t.Status is null or "CREATING" or "PENDING"), ct);
+
             var results = await BuildOffersAsync(ct);
 
             if (_appSettings.DryRun)
@@ -147,13 +380,6 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
                 _logger.LogInformation("Dry run - nothing was sent to InPost. Set AppSettings:DryRun=false to publish.");
                 return;
             }
-
-            var tracked = (await _repository.GetTrackedAsync(Account, ct))
-                .ToDictionary(t => t.AllegroOfferId, StringComparer.OrdinalIgnoreCase);
-
-            await ResolvePendingCommandsAsync(tracked.Values, ct);
-
-            await RefreshStatusesAsync(tracked.Values.Where(t => t.InPostOfferId != null && t.Status is null or "CREATING" or "PENDING"), ct);
 
             tracked = (await _repository.GetTrackedAsync(Account, ct))
                 .ToDictionary(t => t.AllegroOfferId, StringComparer.OrdinalIgnoreCase);
@@ -167,9 +393,35 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
             }
 
             // Oferta, której komenda utworzenia się nie powiodła (FAILED), idzie jeszcze raz.
-            await CreateOffersAsync(ready
+            var toCreate = ready
                 .Where(r => !tracked.TryGetValue(r.Offer.Id, out var t) || t.InPostOfferId == null || t.Status == "FAILED")
-                .ToList(), ct);
+                .ToList();
+
+            bool linkedExisting;
+
+            try
+            {
+                linkedExisting = toCreate.Count > 0 && await LinkExistingOffersAsync(toCreate, tracked, ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Bez listy ofert z InPost nie wiemy, czy oferta już tam jest - nie zakładamy nic, żeby nie dublować.
+                _logger.LogError("Could not list InPost offers, new offers are not created in this cycle: {Error}", Describe(ex));
+                linkedExisting = false;
+                toCreate.Clear();
+            }
+
+            if (linkedExisting)
+            {
+                tracked = (await _repository.GetTrackedAsync(Account, ct))
+                    .ToDictionary(t => t.AllegroOfferId, StringComparer.OrdinalIgnoreCase);
+
+                toCreate = toCreate
+                    .Where(r => !tracked.TryGetValue(r.Offer.Id, out var t) || t.InPostOfferId == null || t.Status == "FAILED")
+                    .ToList();
+            }
+
+            await CreateOffersAsync(toCreate, ct);
 
             var live = ready
                 .Where(r => tracked.TryGetValue(r.Offer.Id, out var t) && t.InPostOfferId != null && t.Status != "FAILED")
@@ -178,9 +430,11 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
 
             // Treść (opis, atrybuty, zdjęcia, wymiary...) aktualizujemy, gdy zmienił się jej skrót, a ofertę
             // z błędami walidacji (PENDING) - w każdym cyklu, bo poprawka mogła przyjść z danych dostawcy.
+            // Ofertę odrzuconą przez moderację (REJECTED) wysyłamy ponownie tylko po zmianie treści
+            // (np. poprawiony opis albo inna kategoria) - ta sama treść zostałaby odrzucona znowu.
             var patched = await UpdateContentAsync(live
                 .Where(x => x.Tracked.Status is "PENDING"
-                    || (x.Tracked.Status is "PUBLISHED" or "SOLDOUT" or "CLOSED" && x.Tracked.ContentHash != x.Result.ContentHash))
+                    || (x.Tracked.Status is "PUBLISHED" or "SOLDOUT" or "CLOSED" or "REJECTED" && x.Tracked.ContentHash != x.Result.ContentHash))
                 .OrderBy(x => x.Tracked.Status == "PENDING" ? 0 : 1)
                 .ToList(), ct);
 
@@ -223,6 +477,78 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
                     await CloseOffersAsync(toClose, ct);
                 }
             }
+        }
+
+        /// <summary>
+        /// Oferty, które są już w InPost, ale nie ma ich w naszej tabeli (np. nowa baza, założone z innej
+        /// instancji serwisu albo zapis po POST się nie udał), podpinamy po externalId (kod produktu)
+        /// zamiast zakładać duplikat. Bez skrótu treści i ceny - w tym samym cyklu dostaną pełny PATCH.
+        /// Listę pobieramy tylko, gdy InPost ma więcej ofert, niż znamy.
+        /// </summary>
+        /// <returns>Czy podpięto jakąkolwiek ofertę.</returns>
+        private async Task<bool> LinkExistingOffersAsync(
+            List<OfferBuildResult> toCreate,
+            Dictionary<string, TrackedInPostOffer> tracked,
+            CancellationToken ct)
+        {
+            const int PageSize = 30;
+
+            var known = tracked.Values.Where(t => t.InPostOfferId != null).Select(t => t.InPostOfferId!.Value).ToHashSet();
+
+            // FAILED = komenda utworzenia się nie powiodła, więc takiej oferty w InPost nie ma.
+            var knownExisting = tracked.Values.Count(t => t.InPostOfferId != null && t.Status != "FAILED");
+
+            var first = await _client.GetAsync<OffersPage>(_client.Org($"offers?limit={PageSize}&offset=0"), ct);
+            var total = first.Page?.Total ?? 0;
+
+            if (total <= knownExisting)
+                return false;
+
+            var existing = new Dictionary<string, OfferDetails>(StringComparer.OrdinalIgnoreCase);
+            var page = first;
+
+            for (var offset = 0; ; )
+            {
+                foreach (var details in page.Data ?? new List<OfferDetails>())
+                {
+                    var externalId = details.Offer?.ExternalId?.Trim();
+
+                    if (!string.IsNullOrEmpty(externalId) && !known.Contains(details.Offer!.Id))
+                        existing.TryAdd(externalId, details);
+                }
+
+                offset += PageSize;
+
+                if (offset >= total || (page.Data?.Count ?? 0) == 0)
+                    break;
+
+                ct.ThrowIfCancellationRequested();
+                page = await _client.GetAsync<OffersPage>(_client.Org($"offers?limit={PageSize}&offset={offset}"), ct);
+            }
+
+            var linked = 0;
+
+            foreach (var result in toCreate)
+            {
+                var proposal = result.Proposal!;
+
+                if (!existing.Remove(proposal.ExternalId!.Trim(), out var details))
+                    continue;
+
+                await _repository.UpsertAsync(Account, result.Offer.Id, proposal.ExternalId!,
+                    inPostOfferId: details.Offer!.Id, status: details.Offer.Status,
+                    validationErrors: FormatValidationErrors(details) ?? string.Empty, lastError: string.Empty, ct: ct);
+
+                linked++;
+                _logger.LogInformation("InPost offer {Code} already exists ({OfferId}, {Status}) - linked to Allegro offer {AllegroId} instead of creating a new one.",
+                    proposal.ExternalId, details.Offer.Id, details.Offer.Status, result.Offer.Id);
+            }
+
+            if (existing.Count > 0)
+                _logger.LogWarning("InPost has {Count} offers not tracked by this service and not matching any candidate: {Codes}",
+                    existing.Count, string.Join(", ", existing.Keys.Take(20)));
+
+            return linked > 0;
         }
 
         private async Task CreateOffersAsync(List<OfferBuildResult> toCreate, CancellationToken ct)
@@ -582,10 +908,18 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
                 : group.Trim();
         }
 
-        private static string? FormatValidationErrors(OfferDetails details) =>
-            details.Metadata?.ValidationErrors is { Count: > 0 } list
-                ? string.Join("; ", list.Select(e => $"{e.ValidationCode}: {e.ValidationMessage}"))
-                : null;
+        /// <summary>Błędy walidacji i powody odrzucenia przez moderację InPost, w jednym tekście.</summary>
+        private static string? FormatValidationErrors(OfferDetails details)
+        {
+            var messages = (details.Metadata?.ValidationErrors ?? new List<ValidationError>())
+                .Select(e => $"{e.ValidationCode}: {e.ValidationMessage}")
+                .Concat((details.Metadata?.RejectionReasons ?? new List<RejectionReason>())
+                    .Where(r => !string.IsNullOrWhiteSpace(r.ReasonMessage))
+                    .Select(r => $"Odrzucenie: {r.ReasonMessage!.Trim()}"))
+                .ToList();
+
+            return messages.Count > 0 ? string.Join("; ", messages) : null;
+        }
 
         private static string Describe(Exception ex) => ex is InPostApiException api ? api.Describe() : ex.Message;
     }

@@ -180,6 +180,21 @@ namespace JSAGROSyncServices.Products.Repositories
                     commandType: CommandType.StoredProcedure,
                     commandTimeout: 900);
 
+                // Szczegóły mogą być pobierane ponownie (po zmianie treści oferty) - stare opisy i atrybuty
+                // usuwamy, bo procedury poniżej tylko dopisują wiersze.
+                var offerIds = new DataTable();
+                offerIds.Columns.Add("OfferId", typeof(string));
+
+                foreach (var offerId in offers.Select(o => o.Id).Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.OrdinalIgnoreCase))
+                    offerIds.Rows.Add(offerId);
+
+                await connection.ExecuteAsync(
+                    "AllegroOffers_DeleteDetailRows",
+                    new { OfferIds = offerIds.AsTableValuedParameter("dbo.OfferIdList") },
+                    transaction,
+                    commandType: CommandType.StoredProcedure,
+                    commandTimeout: 900);
+
                 var productIdUpdates = offers
                     .Select(o => new
                     {

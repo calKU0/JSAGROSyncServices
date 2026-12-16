@@ -201,6 +201,30 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Repositories
                 cancellationToken: ct));
         }
 
+        /// <summary>Zapisuje kategorię InPost ustaloną po odrzuceniu kategorii przez walidację InPost.</summary>
+        public async Task SetCategoryOverrideAsync(string allegroOfferId, string categoryId, string rejectedCategories, CancellationToken ct)
+        {
+            using var connection = _context.CreateConnection();
+
+            await connection.ExecuteAsync(new CommandDefinition(
+                "dbo.InPostOffers_SetCategoryOverride",
+                new { AllegroOfferId = allegroOfferId, CategoryOverride = categoryId, RejectedCategories = rejectedCategories },
+                commandType: CommandType.StoredProcedure,
+                cancellationToken: ct));
+        }
+
+        /// <summary>Zapisuje adresy zdjęć odrzuconych przez InPost (rozdzielone nową linią).</summary>
+        public async Task SetRejectedImagesAsync(string allegroOfferId, string rejectedImages, CancellationToken ct)
+        {
+            using var connection = _context.CreateConnection();
+
+            await connection.ExecuteAsync(new CommandDefinition(
+                "dbo.InPostOffers_SetRejectedImages",
+                new { AllegroOfferId = allegroOfferId, RejectedImages = rejectedImages },
+                commandType: CommandType.StoredProcedure,
+                cancellationToken: ct));
+        }
+
         private static List<string> ParseValues(string? json)
         {
             if (string.IsNullOrWhiteSpace(json))

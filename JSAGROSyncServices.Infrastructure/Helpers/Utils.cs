@@ -1,16 +1,34 @@
 ﻿using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
+using SixLabors.ImageSharp.Formats.Bmp;
+using SixLabors.ImageSharp.Formats.Gif;
 using SixLabors.ImageSharp.Formats.Jpeg;
+using SixLabors.ImageSharp.Formats.Png;
+using SixLabors.ImageSharp.Formats.Webp;
 using SixLabors.ImageSharp.Processing;
 
 namespace JSAGROSyncServices.Infrastructure.Helpers
 {
     public static class Utils
     {
+        // Tylko formaty zdjęć produktów. Bez TIFF (i reszty rzadkich formatów): ImageSharp 3.1.x ma
+        // podatność w dekoderze TIFF (GHSA-v76p-62qx-wwq2), a wersja z poprawką (3.2+) wymaga płatnej
+        // licencji przy buildzie Release. Obrazek w innym formacie jest pomijany jak każdy nieczytelny.
+        private static readonly DecoderOptions ProductImageDecoder = new()
+        {
+            Configuration = new Configuration(
+                new JpegConfigurationModule(),
+                new PngConfigurationModule(),
+                new WebpConfigurationModule(),
+                new GifConfigurationModule(),
+                new BmpConfigurationModule())
+        };
+
         public static byte[]? EnsureImageMinSize(byte[] image, int minWidth = 400, int minHeight = 400)
         {
             try
             {
-                using var imageTemp = Image.Load(image);
+                using var imageTemp = Image.Load(ProductImageDecoder, image);
 
                 if (imageTemp.Width >= minWidth && imageTemp.Height >= minHeight)
                     return image; // already large enough

@@ -24,7 +24,8 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
         private const int MaxSkuLength = 100;
         private const int MaxAttributeValueLength = 1024;
         private const int MaxAttributes = 120;
-        private const int MaxMultiValues = 50;
+        // InPost odrzuca ofertę, gdy atrybut ma więcej wartości ("Zbyt wiele wartości atrybutu: N (maksymalnie 5)").
+        internal const int MaxMultiValues = 5;
 
         /// <summary>Wartości parametrów, które nic nie mówią - traktujemy je jak brak wartości.</summary>
         private static readonly HashSet<string> MeaninglessValues = new(StringComparer.OrdinalIgnoreCase)
@@ -90,16 +91,17 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
             if (images.Count == 0)
                 return result.Skip("Brak zdjęć - InPost wymaga co najmniej jednego.");
 
-            var name = Truncate(FirstNonEmpty(offer.Name, product.Name), MaxNameLength);
+            var name = WithPackageSize(FirstNonEmpty(offer.Name, product.Name), PackageSize(product));
 
             if (string.IsNullOrWhiteSpace(name))
                 return result.Skip("Brak nazwy.");
 
-            var description = BuildDescription(offer);
             var brand = Truncate(ResolveBrand(offer), MaxBrandLength);
 
             if (string.IsNullOrWhiteSpace(brand))
                 return result.Skip($"Nie udało się ustalić marki (ustaw DefaultBrand dla cennika '{offer.DeliveryName}').");
+
+            var description = BuildDescription(offer, brand);
 
             var price = InPostPricing.Calculate(product, _priceSettings);
             var code = product.Code.Trim();
@@ -125,7 +127,7 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
                 Stock = new Stock
                 {
                     Quantity = Math.Min(stock, 999_999),
-                    Unit = MapUnit(product.Unit)
+                    Unit = PackageSize(product) > 1 ? "SET" : MapUnit(product.Unit)
                 },
                 Price = new PriceTag
                 {
@@ -146,6 +148,9 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
                 result.Warnings.Add("Brak pełnych wymiarów produktu - wysłana jest tylko waga.");
             else if (dimension.Source == DimensionSource.PriceList)
                 result.Warnings.Add($"Brak wymiarów produktu - wysłane wymiary paczki z cennika '{offer.DeliveryName}'.");
+
+            if (dimension?.WeightIsFallback == true)
+                result.Warnings.Add($"Brak wagi produktu - wysłana waga zastępcza {_offerSettings.FallbackWeightKg:0.##} kg.");
 
             return result;
         }
@@ -213,6 +218,12 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
                 result.Height = ToMillimetres(sidesCm[2]);
             }
 
+            if (weightKg <= 0 && _offerSettings.FallbackWeightKg > 0)
+            {
+                weightKg = _offerSettings.FallbackWeightKg;
+                result.WeightIsFallback = true;
+            }
+
             if (weightKg > 0)
                 result.Weight = Math.Max(1, (int)Math.Ceiling(weightKg * 1000m));
 
@@ -247,7 +258,8 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
 
         // ------------------------------------------------------------------ zdjęcia
 
-        private List<OfferImage> BuildImages(InPostSourceOffer offer)
+        /// <summary>Zdjęcia oferty z nazwami plików, pod którymi idą do InPost (InPost podaje je w błędach).</summary>
+        internal List<OfferImage> BuildImages(InPostSourceOffer offer)
         {
             var urls = new List<string>();
 
@@ -269,14 +281,18 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
 
             var slug = Slug(offer.Product.Code);
 
+            // Numer w nazwie pliku liczymy przed pominięciem odrzuconych zdjęć - nazwy pozostałych się nie
+            // zmieniają, więc błąd InPost ("Nieprawidłowe zdjęcia: kod-6.jpg") zawsze wskazuje to samo zdjęcie.
             return urls
                 .Where(u => Uri.TryCreate(u, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select((url, index) => new { Url = url, Number = index + 1 })
+                .Where(i => !offer.RejectedImageUrls.Contains(i.Url))
                 .Take(Math.Clamp(_offerSettings.MaxImages, 1, 20))
-                .Select((url, index) => new OfferImage
+                .Select((image, index) => new OfferImage
                 {
-                    FileName = $"{slug}-{index + 1}.jpg",
-                    FileUrl = url,
+                    FileName = $"{slug}-{image.Number}.jpg",
+                    FileUrl = image.Url,
                     Priority = index + 1
                 })
                 .ToList();
@@ -284,33 +300,101 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
 
         // ------------------------------------------------------------------ opis
 
+        /// <summary>InPost odrzuca opis krótszy niż 100 znaków (liczony bez znaczników HTML) - zostawiamy zapas.</summary>
+        internal const int MinDescriptionLength = 120;
+
+        private static readonly Regex HtmlTags = new(@"<[^>]+>", RegexOptions.Compiled);
+
         /// <summary>
         /// Opis z oferty Allegro (to, co widzi kupujący na Allegro: nazwa, kod, opis, parametry,
         /// zastosowanie, zamienniki), sekcja po sekcji. Zdjęcia z opisu idą do galerii.
-        /// Gdy oferta nie ma opisu tekstowego, składamy go z danych produktu.
+        /// Gdy oferta nie ma opisu tekstowego, składamy go z danych produktu. Opis krótszy niż
+        /// minimum InPost uzupełniamy danymi produktu, a w ostateczności akapitem z nazwą, marką i kodem.
         /// </summary>
-        private static string BuildDescription(InPostSourceOffer offer)
+        internal static string BuildDescription(InPostSourceOffer offer, string brand)
         {
             var html = string.Concat(offer.Descriptions
                 .Where(d => string.Equals(d.Type, "TEXT", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(d.Content))
                 .OrderBy(d => d.SectionId)
                 .Select(d => d.Content.Trim()));
 
+            var product = offer.Product;
+            var name = FirstNonEmpty(offer.Name, product.Name);
+            string description;
+
             if (!string.IsNullOrWhiteSpace(html))
+            {
                 // Opisy ofert Allegro wystawionych przed poprawką mają tagi dostawcy zakodowane jako tekst
                 // (&lt;b&gt;) - zamieniamy je na prawdziwe akapity, żeby kupujący w InPost nie widział tagów.
-                return DescriptionFormatter.Format(SupplierHtml.ToBlocks(html, decodeEscapedTags: true));
+                description = SupplierHtml.ToBlocks(html, decodeEscapedTags: true);
 
-            var product = offer.Product;
+                if (PlainLength(description) < MinDescriptionLength)
+                    description += ProductSections(product, PlainText(description));
+            }
+            else
+            {
+                description = $"<p><b>{Encode(name)}</b></p><p><b>Kod produktu: </b>{Encode(product.Code)}</p>"
+                    + ProductSections(product, string.Empty);
+            }
+
+            if (PlainLength(description) < MinDescriptionLength)
+            {
+                description += $"<p>{Encode(name)} - marka {Encode(brand)}, kod produktu {Encode(product.Code?.Trim())}. " +
+                    "Produkt fabrycznie nowy. Przed zakupem porównaj kod lub numer katalogowy części, a w razie " +
+                    "wątpliwości co do dopasowania napisz do nas - pomożemy dobrać właściwą część.</p>";
+            }
+
+            // Opakowanie zbiorcze (Rolmar: jednostka "opak", cena i stan za całe opakowanie) - kupujący musi
+            // od razu widzieć, że płaci za kilka sztuk.
+            var packageSize = PackageSize(product);
+
+            if (packageSize > 1)
+                description = $"<p><b>Sprzedawane w opakowaniu po {packageSize} szt. - cena dotyczy całego opakowania.</b></p>" + description;
+
+            return DescriptionFormatter.Format(description);
+        }
+
+        /// <summary>
+        /// Liczba sztuk w opakowaniu, za które jest cena. Tylko Rolmar podaje cenę i stan za opakowanie
+        /// (jednostka "opak"); u Gąski <see cref="RolmarProduct.Package"/> to wymagana wielokrotność
+        /// zamówienia przy cenie za sztukę - tego tu nie obsługujemy.
+        /// </summary>
+        internal static int PackageSize(RolmarProduct product) =>
+            product.Package > 1 && IsPackageUnit(product.Unit) ? (int)Math.Round(product.Package) : 1;
+
+        private static bool IsPackageUnit(string? unit) =>
+            (unit ?? string.Empty).Trim().TrimEnd('.').ToLowerInvariant() is "opak" or "op" or "opakowanie";
+
+        /// <summary>
+        /// Nazwa z liczbą sztuk w opakowaniu. Nie dopisujemy jej, gdy nazwa już ją podaje
+        /// ("(sprzedawane po 10)", "10 szt"). Dopisek zawsze się mieści - skracamy samą nazwę.
+        /// </summary>
+        internal static string WithPackageSize(string name, int packageSize)
+        {
+            if (packageSize <= 1 || MentionsPackageSize(name, packageSize))
+                return Truncate(name, MaxNameLength);
+
+            var suffix = $" (opak. {packageSize} szt.)";
+
+            return Truncate(name, MaxNameLength - suffix.Length) + suffix;
+        }
+
+        private static bool MentionsPackageSize(string name, int packageSize) =>
+            Regex.IsMatch(name, $@"(\bpo\s*{packageSize}\b|\b{packageSize}\s*(szt|sztuk|pcs)\b)", RegexOptions.IgnoreCase);
+
+        /// <summary>Opis, parametry, zastosowanie i zamienniki produktu - bez sekcji, których treść już jest w opisie.</summary>
+        private static string ProductSections(RolmarProduct product, string existingText)
+        {
             var sb = new StringBuilder();
 
-            sb.Append($"<p><b>{Encode(FirstNonEmpty(offer.Name, product.Name))}</b></p>");
-            sb.Append($"<p><b>Kod produktu: </b>{Encode(product.Code)}</p>");
+            bool IsNew(string? text) =>
+                !string.IsNullOrWhiteSpace(text)
+                && !existingText.Contains(PlainText(text).Trim(), StringComparison.OrdinalIgnoreCase);
 
-            if (!string.IsNullOrWhiteSpace(product.Description))
+            if (IsNew(product.Description))
                 sb.Append(SupplierHtml.ToLabelledBlocks("Opis:", product.Description));
 
-            if (product.Specifications?.Count > 0)
+            if (product.Specifications?.Count > 0 && !existingText.Contains("Parametry", StringComparison.OrdinalIgnoreCase))
             {
                 sb.Append("<p><b>Parametry/Wymiary:</b></p><ul>");
 
@@ -320,14 +404,19 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
                 sb.Append("</ul>");
             }
 
-            if (!string.IsNullOrWhiteSpace(product.Fits))
+            if (IsNew(product.Fits))
                 sb.Append(SupplierHtml.ToLabelledBlocks("Pasuje do:", product.Fits));
 
-            if (!string.IsNullOrWhiteSpace(product.Substitutes))
+            if (IsNew(product.Substitutes))
                 sb.Append(SupplierHtml.ToLabelledBlocks("Symbol zamiennika:", product.Substitutes));
 
-            return DescriptionFormatter.Format(sb.ToString());
+            return sb.ToString();
         }
+
+        private static string PlainText(string html) =>
+            Regex.Replace(WebUtility.HtmlDecode(HtmlTags.Replace(html, " ")), @"\s+", " ").Trim();
+
+        internal static int PlainLength(string html) => PlainText(html).Length;
 
         // ------------------------------------------------------------------ marka
 
@@ -388,6 +477,22 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
         /// wartości kolejno w: parametrach oferty Allegro, parametrach produktu, specyfikacji
         /// produktu i na końcu w danych, które znamy na pewno (kod, zamienniki, marka).
         /// </summary>
+        /// <summary>
+        /// Wymagane atrybuty kategorii, których nie umiemy wypełnić z danych oferty (np. "Klasa efektywności
+        /// energetycznej" w oświetleniu). InPost zostawia taką ofertę w PENDING z CATEGORY_ATTRIBUTES_INCORRECT.
+        /// </summary>
+        internal HashSet<string> MissingRequiredAttributes(InPostSourceOffer offer, IReadOnlyList<AttributeDefinition> definitions)
+        {
+            var filled = BuildAttributes(offer, Truncate(ResolveBrand(offer), MaxBrandLength), definitions, new List<string>())
+                .Select(a => a.Id)
+                .ToHashSet(StringComparer.Ordinal);
+
+            return definitions
+                .Where(d => d.ExpectedValue is "ONE" or "AT_LEAST_ONE" && !filled.Contains(d.Id))
+                .Select(d => d.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+
         internal List<AttributeValue> BuildAttributes(
             InPostSourceOffer offer,
             string brand,
@@ -456,7 +561,7 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Mappers
                 {
                     Id = definition.Id,
                     Lang = definition.Lang,
-                    Values = single ? values.Take(1).ToList() : values.Take(MaxMultiValues).ToList()
+                    Values = values.Distinct(StringComparer.OrdinalIgnoreCase).Take(single ? 1 : MaxMultiValues).ToList()
                 });
             }
 

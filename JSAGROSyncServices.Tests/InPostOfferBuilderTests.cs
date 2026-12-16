@@ -1,3 +1,4 @@
+using Allegro.JSAGRO.InPost.ProductsService.Services;
 using Allegro.JSAGRO.InPost.ProductsService.DTOs;
 using Allegro.JSAGRO.InPost.ProductsService.Mappers;
 using Allegro.JSAGRO.InPost.ProductsService.Models;
@@ -136,6 +137,19 @@ namespace JSAGROSyncServices.Tests
         }
 
         [Fact]
+        public void Multi_value_attribute_is_capped_at_inpost_limit()
+        {
+            var offer = Offer();
+            offer.Product.Substitutes = string.Join(", ", Enumerable.Range(1, 48).Select(i => $"ZAM-{i}")) + ", zam-1";
+
+            var substitutes = Builder().Build(offer, TractorCategory, PartAttributes()).Proposal!
+                .Product.Attributes!.Single(a => a.Id == "a2");
+
+            Assert.Equal(InPostOfferBuilder.MaxMultiValues, substitutes.Values.Count);
+            Assert.Equal(new[] { "ZAM-1", "ZAM-2", "ZAM-3", "ZAM-4", "ZAM-5" }, substitutes.Values);
+        }
+
+        [Fact]
         public void Builds_full_offer()
         {
             var result = Builder().Build(Offer(), TractorCategory, PartAttributes());
@@ -149,7 +163,8 @@ namespace JSAGROSyncServices.Tests
             Assert.Equal("5902287148831", p.Product.Ean);
             Assert.Equal("Waryński", p.Product.Brand);
             Assert.Equal(TractorCategory, p.Product.CategoryId);
-            Assert.Equal("<p><b>Elektrozawór</b></p>", p.Product.Description);
+            Assert.StartsWith("<p><b>Elektrozawór</b></p>", p.Product.Description);
+            Assert.True(InPostOfferBuilder.PlainLength(p.Product.Description) >= InPostOfferBuilder.MinDescriptionLength);
             Assert.Equal(24, p.Stock.Quantity);
             Assert.Equal("UNIT", p.Stock.Unit);
             Assert.Equal("23%", p.Price.TaxRateInfo);
@@ -386,6 +401,194 @@ namespace JSAGROSyncServices.Tests
             Assert.Contains("Brak odpowiednika", mapper.Map(4000).Reason);
             // Rodzic bez liścia "Pozostałe" nie może przyjąć oferty.
             Assert.Null(mapper.Map(252182).InPostCategoryId);
+        }
+
+        [Fact]
+        public void Short_description_is_completed_with_product_data()
+        {
+            var offer = Offer(("Średnica", "12", "mm"));
+            offer.Product.Fits = "Ursus C-360";
+
+            var description = InPostOfferBuilder.BuildDescription(offer, "Waryński");
+
+            Assert.StartsWith("<p><b>Elektrozawór</b></p>", description);
+            Assert.Contains("Parametry/Wymiary:", description);
+            Assert.Contains("Ursus C-360", description);
+            Assert.True(InPostOfferBuilder.PlainLength(description) >= InPostOfferBuilder.MinDescriptionLength);
+        }
+
+        [Fact]
+        public void Description_without_any_product_data_gets_generic_paragraph()
+        {
+            var offer = Offer();
+            offer.Descriptions.Clear();
+            offer.Product.Description = null;
+
+            var description = InPostOfferBuilder.BuildDescription(offer, "Waryński");
+
+            Assert.Contains("marka Waryński, kod produktu W-E12DVS3/2-80L", description);
+            Assert.True(InPostOfferBuilder.PlainLength(description) >= InPostOfferBuilder.MinDescriptionLength);
+        }
+
+        [Theory]
+        [InlineData("Motoryzacja > Części do maszyn rolniczych > Do traktorów", true)]
+        [InlineData("Dom i ogród > Narzędzia > Szczypce, nożyce, obcęgi", false)]
+        public void Category_rejection_applies_only_to_the_rejected_category(string path, bool rejected)
+        {
+            const string errors = "PRODUCT_DESCRIPTION_NOT_VALID: Opis za krótki; CATEGORY_INCORRECT: Kategoria oferty 'Motoryzacja > Części do maszyn rolniczych > Do traktorów' jest nieprawidłowa.";
+
+            Assert.Equal(rejected, Allegro.JSAGRO.InPost.ProductsService.Services.InPostService.IsCategoryRejected(errors, path));
+            Assert.False(Allegro.JSAGRO.InPost.ProductsService.Services.InPostService.IsCategoryRejected(null, path));
+        }
+
+        [Fact]
+        public void Rejected_image_is_dropped_and_other_names_stay_the_same()
+        {
+            var offer = Offer();
+            offer.Images = "[\"https://a.allegroimg.com/original/1\",\"https://a.allegroimg.com/original/2\",\"https://a.allegroimg.com/original/3\"]";
+            offer.RejectedImageUrls = new HashSet<string> { "https://a.allegroimg.com/original/2" };
+
+            var images = Builder().BuildImages(offer);
+
+            Assert.Equal(new[] { "https://a.allegroimg.com/original/1", "https://a.allegroimg.com/original/3" }, images.Select(i => i.FileUrl));
+            Assert.EndsWith("-3.jpg", images[1].FileName);
+            Assert.Equal(new[] { 1, 2 }, images.Select(i => i.Priority));
+        }
+
+        [Fact]
+        public void Image_names_are_read_from_image_error_only()
+        {
+            const string error = "IMAGE_NOT_FOUND: Wszystkie zdjęcia produktu muszą być prawidłowe. Nieprawidłowe zdjęcia: w9132-680k-6.jpg (niezgodne z wymaganiami - Wymiary zdjęcia nie spełniają minimalnych wymagań (minimalna wysokość 50 px, minimalna szerokość 50 px, minimalny rozmiar pliku 1 kB)), w9132-680k-7.jpg (brak pliku)";
+
+            Assert.Equal(new[] { "w9132-680k-6.jpg", "w9132-680k-7.jpg" }, InPostService.RejectedImageNames(error).OrderBy(n => n));
+            Assert.Empty(InPostService.RejectedImageNames("PRODUCT_DESCRIPTION_NOT_VALID: plik a-1.jpg"));
+            Assert.Empty(InPostService.RejectedImageNames(null));
+        }
+
+        [Fact]
+        public void Product_without_weight_gets_fallback_weight()
+        {
+            var offer = Offer();
+            offer.Product.Weight = 0;
+            offer.Weight = 0;
+
+            var result = Builder().Build(offer, TractorCategory, PartAttributes());
+
+            Assert.Equal(1000, result.Proposal!.Product.Dimension!.Weight);
+            Assert.Contains(result.Warnings, w => w.StartsWith("Brak wagi produktu"));
+        }
+
+        [Fact]
+        public void Hinted_category_skips_every_category_rejected_before()
+        {
+            // WMK006: InPost odrzucił "Pozostałe narzędzia", potem "Pasy narzędziowe" - bez pamięci
+            // odrzuconych serwis wracał do pierwszej i krążył między nimi.
+            var rejected = InPostService.ParseRejectedCategories("pozostale;pasy");
+            var hints = new[] { "pozostale", "pozostale", "pasy", "pasy", "pasy", "mlotki", null };
+
+            Assert.Equal("mlotki", InPostService.PickHintedCategory(hints, rejected, _ => true));
+            Assert.Null(InPostService.PickHintedCategory(new[] { "pozostale", "pasy" }, rejected, _ => true));
+            Assert.Null(InPostService.PickHintedCategory(new[] { "galaz" }, rejected, id => id != "galaz"));
+        }
+
+        [Fact]
+        public void Required_attribute_without_source_value_is_reported_missing()
+        {
+            var definitions = PartAttributes();
+            definitions.Add(new() { Id = "e1", Name = "Klasa efektywności energetycznej", Type = "TEXT_VALUE", ExpectedValue = "ONE", Lang = "pl_PL" });
+            definitions.Add(new() { Id = "e2", Name = "Klasa efektywności energetycznej - stara klasyfikacja", Type = "TEXT_VALUE", ExpectedValue = "NULL_OR_ONE", Lang = "pl_PL" });
+            definitions.Add(new() { Id = "e3", Name = "Marka", Type = "TEXT_VALUE", ExpectedValue = "ONE", Lang = "pl_PL" });
+
+            var missing = Builder().MissingRequiredAttributes(Offer(), definitions);
+
+            Assert.Equal(new[] { "Klasa efektywności energetycznej" }, missing);
+        }
+
+        [Fact]
+        public void Category_is_rejected_only_for_missing_required_attribute_named_in_error()
+        {
+            const string errors = "CATEGORY_ATTRIBUTES_INCORRECT: Atrybut 'Klasa efektywności energetycznej' wymaga dokładnie jednej wartości o typie tekst.";
+            var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Klasa efektywności energetycznej" };
+
+            Assert.True(InPostService.IsMissingAttributeRejected(errors, missing));
+            Assert.False(InPostService.IsMissingAttributeRejected(errors, new HashSet<string>()));
+            Assert.False(InPostService.IsMissingAttributeRejected("CATEGORY_INCORRECT: Kategoria 'X' jest nieprawidłowa.", missing));
+        }
+
+        [Fact]
+        public void Hints_are_queried_by_ean_first_then_by_shortened_name()
+        {
+            Assert.Equal(
+                new[] { "ean=5902287223293", "name=Grabie%20do%20li%C5%9Bci", "name=Grabie%20do", "name=Grabie" },
+                InPostService.HintQueries(" 5902287223293 ", "Grabie do liści"));
+
+            // Bez EAN (albo z czymś, co EAN-em nie jest) - tylko nazwa.
+            Assert.Equal(new[] { "name=Szczypce" }, InPostService.HintQueries(null, "Szczypce"));
+            Assert.Equal(new[] { "name=Szczypce" }, InPostService.HintQueries("brak", "Szczypce"));
+        }
+
+        [Fact]
+        public void Rejected_categories_round_trip()
+        {
+            var set = InPostService.ParseRejectedCategories(null);
+            set.Add("a"); set.Add("b"); set.Add("a");
+
+            Assert.Equal("a;b", InPostService.JoinRejectedCategories(set));
+            Assert.Equal(2, InPostService.ParseRejectedCategories(" a ; b ;").Count);
+        }
+
+        [Theory]
+        [InlineData("Żarówka 12V 2W BA9s TEGER, (sprzedawane po 10)", "Żarówka 12V 2W BA9s TEGER, (sprzedawane po 10)")]
+        [InlineData("Opaska zaciskowa 10 szt", "Opaska zaciskowa 10 szt")]
+        [InlineData("Śruba M12x10 kl. 8.8", "Śruba M12x10 kl. 8.8 (opak. 10 szt.)")]
+        public void Package_size_is_added_to_name_only_when_missing(string name, string expected)
+        {
+            Assert.Equal(expected, InPostOfferBuilder.WithPackageSize(name, 10));
+        }
+
+        [Fact]
+        public void Package_suffix_always_fits_in_name()
+        {
+            var name = InPostOfferBuilder.WithPackageSize(new string('a', 200), 25);
+
+            Assert.Equal(150, name.Length);
+            Assert.EndsWith(" (opak. 25 szt.)", name);
+        }
+
+        [Theory]
+        [InlineData("opak", 10, 10)]
+        [InlineData("opak", 1, 1)]
+        [InlineData("szt.", 10, 1)]
+        public void Package_size_counts_only_for_package_unit(string unit, decimal package, int expected)
+        {
+            Assert.Equal(expected, InPostOfferBuilder.PackageSize(new RolmarProduct { Unit = unit, Package = package }));
+        }
+
+        [Fact]
+        public void Packaged_product_is_sold_as_set_with_note_in_description()
+        {
+            var offer = Offer();
+            offer.Product.Unit = "opak";
+            offer.Product.Package = 10;
+
+            var p = Builder().Build(offer, TractorCategory, PartAttributes()).Proposal!;
+
+            Assert.Equal("SET", p.Stock.Unit);
+            Assert.StartsWith("<p><b>Sprzedawane w opakowaniu po 10 szt.", p.Product.Description);
+            Assert.EndsWith("(opak. 10 szt.)", p.Product.Name);
+        }
+
+        [Fact]
+        public void Long_description_is_left_as_is()
+        {
+            var offer = Offer(("Średnica", "12", "mm"));
+            var text = "<p>" + string.Concat(Enumerable.Repeat("Solidny elektrozawór do instalacji hydraulicznej. ", 5)).Trim() + "</p>";
+            offer.Descriptions = [new AllegroOfferDescription { SectionId = 1, Type = "TEXT", Content = text }];
+
+            var description = InPostOfferBuilder.BuildDescription(offer, "Waryński");
+
+            Assert.DoesNotContain("Parametry/Wymiary:", description);
+            Assert.DoesNotContain("fabrycznie nowy", description);
         }
     }
 }
