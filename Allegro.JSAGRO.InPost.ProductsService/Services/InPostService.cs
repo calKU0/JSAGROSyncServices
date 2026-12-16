@@ -202,7 +202,7 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
         private async Task ApplyRejectedImagesAsync(InPostSourceOffer offer, TrackedInPostOffer tracked, InPostOfferBuilder builder, CancellationToken ct)
         {
             var rejected = ParseRejectedImages(tracked.RejectedImages);
-            offer.RejectedImageUrls = rejected;
+            offer.RejectedImageUrls = new HashSet<string>(rejected, StringComparer.OrdinalIgnoreCase);
 
             var names = RejectedImageNames(tracked.ValidationErrors);
 
@@ -218,6 +218,9 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Services
 
             foreach (var image in newlyRejected)
                 rejected.Add(image.FileUrl);
+
+            // Jawnie, a nie przez współdzielony zbiór - oferta budowana w tym cyklu idzie już bez tych zdjęć.
+            offer.RejectedImageUrls = new HashSet<string>(rejected, StringComparer.OrdinalIgnoreCase);
 
             await _repository.SetRejectedImagesAsync(tracked.AllegroOfferId, string.Join('\n', rejected), ct);
 
