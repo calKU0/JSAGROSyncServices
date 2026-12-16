@@ -68,6 +68,12 @@ and catalog matching are unit tested — the rules where a silent error reaches 
 
 ## Screenshots
 
+The settings and logs are sample data.
+
+### Configurator — choosing an account and a service
+
+![Configurator service selection](./Screenshots/service_pick_view.png)
+
 ### Configurator — log view
 
 ![Configurator log view](./Screenshots/log_view.png)
