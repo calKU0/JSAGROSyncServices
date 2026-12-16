@@ -19,6 +19,10 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Models
         public string DeliveryName { get; set; } = string.Empty;
         public string? AllegroProductId { get; set; }
         public string? Images { get; set; }
+
+        /// <summary>Adresy zdjęć odrzuconych już przez InPost (IMAGE_NOT_FOUND) - nie wysyłamy ich więcej.</summary>
+        public IReadOnlySet<string> RejectedImageUrls { get; set; } = new HashSet<string>();
+
         public decimal Weight { get; set; }
         public string? HandlingTime { get; set; }
         public string? ResponsibleProducer { get; set; }
@@ -73,5 +77,17 @@ namespace Allegro.JSAGRO.InPost.ProductsService.Models
         public Guid? PriceCommandId { get; set; }
         public int? PendingStock { get; set; }
         public Guid? StockCommandId { get; set; }
+
+        /// <summary>Błędy walidacji i powody odrzucenia z ostatniego odczytu oferty.</summary>
+        public string? ValidationErrors { get; set; }
+
+        /// <summary>Kategoria InPost z podpowiedzi InPost, użyta po błędzie CATEGORY_INCORRECT.</summary>
+        public string? CategoryOverride { get; set; }
+
+        /// <summary>Kategorie InPost już odrzucone dla tej oferty (CATEGORY_INCORRECT), rozdzielone średnikiem.</summary>
+        public string? RejectedCategories { get; set; }
+
+        /// <summary>Adresy zdjęć odrzuconych przez InPost (IMAGE_NOT_FOUND), rozdzielone znakiem nowej linii.</summary>
+        public string? RejectedImages { get; set; }
     }
 }

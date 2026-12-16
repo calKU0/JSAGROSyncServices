@@ -139,11 +139,8 @@ namespace ServiceManager.Helpers
             new ConfigField { Key = "InPostApiCredentials:OrganizationId", Label = "ID organizacji (sklepu)", Group = "InPost API", IsEnabled = false, IsVisable = false },
 
             // Wysyłka do InPost
-            new ConfigField { Key = "AppSettings:DryRun", Label = "Tryb próbny (bez wysyłki do InPost)", Group = "Wysyłka do InPost", FieldType = ConfigFieldType.Bool, Description = "Zaznaczone: serwis buduje oferty i zapisuje w logu, ile jest gotowych i dlaczego reszta odpadła, ale niczego nie wysyła do InPost." },
-            new ConfigField { Key = "AppSettings:MaxClosePercentPerCycle", Label = "Bezpiecznik: maks. % ofert zamykanych w cyklu", Group = "Wysyłka do InPost", FieldType = ConfigFieldType.Decimal, Description = "Gdy w jednym cyklu do zamknięcia wychodzi więcej ofert (np. chwilowo zerowe stany u dostawcy albo zła mapa kategorii), serwis nic nie zamyka i zgłasza błąd w logu. Poniżej 10 ofert bezpiecznik nie działa. 0 = wyłączony." },
             new ConfigField { Key = "AppSettings:MaxNewOffersPerCycle", Label = "Ile nowych ofert zakładać na cykl", Group = "Wysyłka do InPost", FieldType = ConfigFieldType.Int, Description = "0 = bez limitu. Mniejsza liczba pozwala wypuszczać oferty partiami." },
             new ConfigField { Key = "AppSettings:MaxContentUpdatesPerCycle", Label = "Ile ofert aktualizować treściowo na cykl", Group = "Wysyłka do InPost", FieldType = ConfigFieldType.Int, Description = "Aktualizacja opisu, atrybutów, zdjęć i wymiarów ofert, w których coś się zmieniło. 0 = bez limitu. Ceny i stany są aktualizowane zawsze, bez limitu." },
-            new ConfigField { Key = "AppSettings:TestOfferIds", Label = "Tylko te oferty Allegro (test)", Group = "Wysyłka do InPost", FieldType = ConfigFieldType.StringList, Description = "Numery ofert Allegro. Gdy lista nie jest pusta, serwis obsługuje wyłącznie te oferty i niczego nie zamyka. Pusta lista = wszystkie oferty z cenników poniżej." },
             new ConfigField
             {
                 Key = "AppSettings:DeliveryPriceLists",
@@ -178,52 +175,8 @@ namespace ServiceManager.Helpers
             new ConfigField { Key = "OfferSettings:MaxSideCm", Label = "Maksymalny bok paczki (cm)", Group = "Oferty InPost", FieldType = ConfigFieldType.Decimal, Description = "Limit paczki standardowej InPost. Większe produkty nie są wystawiane." },
             new ConfigField { Key = "OfferSettings:MaxDimensionsSumCm", Label = "Maksymalna suma boków (cm)", Group = "Oferty InPost", FieldType = ConfigFieldType.Decimal },
             new ConfigField { Key = "OfferSettings:MaxWeightKg", Label = "Maksymalna waga (kg)", Group = "Oferty InPost", FieldType = ConfigFieldType.Decimal },
+            new ConfigField { Key = "OfferSettings:FallbackWeightKg", Label = "Waga zastępcza (kg)", Group = "Oferty InPost", FieldType = ConfigFieldType.Decimal, Description = "Waga wysyłana dla produktów bez wagi - bez niej InPost odrzuca ofertę (metoda dostawy). 0 = nie wysyłaj." },
             new ConfigField { Key = "OfferSettings:MaxImages", Label = "Maksymalna liczba zdjęć", Group = "Oferty InPost", FieldType = ConfigFieldType.Int, IsVisable = false },
-            new ConfigField
-            {
-                Key = "OfferSettings:BrandRules",
-                Label = "Reguły marek",
-                Group = "Oferty InPost",
-                FieldType = ConfigFieldType.Table,
-                AddButtonText = "Dodaj regułę",
-                Description = "Ujednolicają markę: gdy marka od dostawcy, nazwa produktu albo kategoria dostawcy zawiera słowo z lewej kolumny, w ofercie InPost będzie marka z prawej (np. WARYNSKI → Waryński). Wielkość liter i polskie znaki nie mają znaczenia.",
-                Columns =
-                {
-                    new TableColumn { Property = "Keyword", Header = "Słowo", Required = true },
-                    new TableColumn { Property = "Brand", Header = "Marka w InPost", Required = true }
-                }
-            },
-
-            // Kategorie InPost
-            new ConfigField
-            {
-                Key = "OfferSettings:CategoryMap",
-                Label = "Mapa kategorii Allegro → InPost",
-                Group = "Kategorie InPost",
-                FieldType = ConfigFieldType.Table,
-                IsDictionary = true,
-                AddButtonText = "Dodaj kategorię",
-                Description = "Ma pierwszeństwo przed dopasowaniem po nazwach. Lewa kolumna: numer kategorii Allegro (działa też dla wszystkich jej podkategorii). Prawa: kategoria InPost - pełna ścieżka, np. „Dom i ogród > Narzędzia > Pozostałe narzędzia”, albo jej UUID. Kategoria InPost musi być liściem drzewa.",
-                Columns =
-                {
-                    new TableColumn { Property = "AllegroCategoryId", Header = "Kategoria Allegro (numer)", Required = true },
-                    new TableColumn { Property = "InPostCategory", Header = "Kategoria InPost (ścieżka lub UUID)", Width = 4, Required = true }
-                }
-            },
-            new ConfigField
-            {
-                Key = "OfferSettings:CategoryPathAliases",
-                Label = "Gałęzie kategorii nazwane inaczej w Allegro i InPost",
-                Group = "Kategorie InPost",
-                FieldType = ConfigFieldType.Table,
-                AddButtonText = "Dodaj alias",
-                Description = "Początek ścieżki Allegro z lewej kolumny jest zamieniany na ścieżkę InPost z prawej, a dalej kategorie dopasowują się po nazwach. Np. „Motoryzacja > Chemia” → „Motoryzacja > Chemia samochodowa”.",
-                Columns =
-                {
-                    new TableColumn { Property = "From", Header = "Ścieżka Allegro", Width = 2, Required = true },
-                    new TableColumn { Property = "To", Header = "Ścieżka InPost", Width = 2, Required = true }
-                }
-            },
         };
     }
 }

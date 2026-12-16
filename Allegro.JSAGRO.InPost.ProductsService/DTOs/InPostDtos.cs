@@ -50,6 +50,10 @@ namespace Allegro.JSAGRO.InPost.ProductsService.DTOs
         /// <summary>Skąd wzięto wymiary - tylko do raportu, nie idzie do API.</summary>
         [JsonIgnore]
         public DimensionSource Source { get; set; }
+
+        /// <summary>Produkt nie ma wagi - wysłana jest waga zastępcza z ustawień.</summary>
+        [JsonIgnore]
+        public bool WeightIsFallback { get; set; }
     }
 
     public enum DimensionSource
@@ -165,7 +169,13 @@ namespace Allegro.JSAGRO.InPost.ProductsService.DTOs
     public class OfferMetadata
     {
         public List<ValidationError>? ValidationErrors { get; set; }
-        public List<object>? RejectionReasons { get; set; }
+        public List<RejectionReason>? RejectionReasons { get; set; }
+    }
+
+    /// <summary>Powód odrzucenia oferty przez moderację InPost (status REJECTED).</summary>
+    public class RejectionReason
+    {
+        public string? ReasonMessage { get; set; }
     }
 
     public class ValidationError
@@ -179,6 +189,37 @@ namespace Allegro.JSAGRO.InPost.ProductsService.DTOs
         public Guid Id { get; set; }
         public string Status { get; set; } = string.Empty;
         public string? ExternalId { get; set; }
+    }
+
+    /// <summary>Podpowiedzi produktów InPost (GET /offers/hint) - używamy z nich kategorii.</summary>
+    public class HintPage
+    {
+        public List<Hint>? Data { get; set; }
+    }
+
+    public class Hint
+    {
+        public HintProduct? Product { get; set; }
+    }
+
+    public class HintProduct
+    {
+        public string? Name { get; set; }
+        public string? CategoryId { get; set; }
+    }
+
+    /// <summary>Strona listy ofert (GET /offers, maks. 30 na stronę).</summary>
+    public class OffersPage
+    {
+        public PageInfo? Page { get; set; }
+        public List<OfferDetails>? Data { get; set; }
+    }
+
+    public class PageInfo
+    {
+        public int Limit { get; set; }
+        public int Offset { get; set; }
+        public int Total { get; set; }
     }
 
     public class OfferPricePatchItem
